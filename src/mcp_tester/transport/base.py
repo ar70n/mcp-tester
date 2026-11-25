@@ -5,9 +5,9 @@ It deliberately knows nothing about JSON-RPC: the tester must be able to send
 bytes that are not valid JSON (or not even valid UTF-8), so the unit of
 exchange is ``bytes`` going out and decoded lines coming in.
 
-Phase 1 implements stdio. Streamable HTTP (phase 2) will implement the same
-interface: ``send`` becomes an HTTP POST and every message found in the
-response body / SSE stream is pushed into the same inbound queue.
+Two implementations: stdio (:mod:`.stdio`) and Streamable HTTP
+(:mod:`.http`), where ``send_raw`` is an HTTP POST and every message found
+in the response body / SSE stream is pushed into the same inbound queue.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ class WireEvent:
     t: float  # seconds since transport start
     data: bytes | None = None  # exact bytes, for sent messages
     framed: bool = True  # False: written without the trailing newline
+    http: dict | None = None  # HTTP transport: {"method": ..., "headers": [[k, v], ...]}
 
     def to_dict(self) -> dict:
         return {"direction": self.direction.value, "raw": self.raw, "t": round(self.t, 4)}
@@ -44,8 +45,11 @@ class ProcessStatus:
     alive: bool
     exit_code: int | None = None
     signal: int | None = None
+    detail: str | None = None  # e.g. "connection refused" for an external HTTP server
 
     def describe(self) -> str:
+        if self.detail:
+            return self.detail
         if self.alive:
             return "running"
         if self.signal is not None:
@@ -116,3 +120,13 @@ class Transport(abc.ABC):
 
     def describe(self) -> str:
         return self.__class__.__name__
+
+    kind = "stdio"
+
+    def mark_unhealthy(self) -> None:
+        """A hang was diagnosed: a shared server must be restarted before it
+        is used again (no-op for per-connection processes)."""
+
+    def set_era(self, era: str | None, version: str | None) -> None:
+        """Tell the transport which era the connection speaks (HTTP derives
+        request headers from it)."""

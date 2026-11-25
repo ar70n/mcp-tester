@@ -172,6 +172,11 @@ class JsonRpcClient:
         self.requests: dict[tuple, PendingRequest] = {}
         self.closed = False
         self._t0 = time.monotonic()
+        # HTTP: requests whose exchange ended without a JSON-RPC response for
+        # them (id key -> the HttpExchange); waiting longer is pointless.
+        self.finished_without_response: dict[tuple, Any] = {}
+        if hasattr(transport, "anomaly_sink"):
+            transport.anomaly_sink = self._transport_anomaly
 
     # ----------------------------------------------------------------- ids
     def next_id(self) -> Json:
@@ -185,6 +190,12 @@ class JsonRpcClient:
         if isinstance(data, str):
             data = data.encode("utf-8", errors="surrogatepass")
         if track:
+            self.track_raw(data)
+        self.transport.send_raw(data)
+
+    def track_raw(self, data: bytes) -> None:
+        """Register ``data`` as a pending request if it parses as one."""
+        if True:
             try:
                 obj = json.loads(data)
             except (ValueError, RecursionError):
@@ -197,7 +208,6 @@ class JsonRpcClient:
                 if key is not None and key != ("null", None):
                     m = obj["method"] if isinstance(obj["method"], str) else None
                     self.requests.setdefault(key, PendingRequest(obj["id"], m, time.monotonic()))
-        self.transport.send_raw(data)
 
     def send(self, obj: Json, track: bool = True) -> None:
         """Send any JSON value. If it looks like a request (dict with an id),
@@ -224,6 +234,9 @@ class JsonRpcClient:
         self.send(msg)
 
     # -------------------------------------------------------------- receive
+    def _transport_anomaly(self, kind: str, detail: str, raw: str | None) -> None:
+        self.anomalies.append(Anomaly(kind, detail, None, raw))
+
     def _ingest(self, raw: str) -> Message:
         obj, kind, problem = classify(raw)
         msg = Message(len(self.messages), raw, time.monotonic() - self._t0, obj, kind, problem)
@@ -270,6 +283,11 @@ class JsonRpcClient:
             return None
         if raw is None:
             return None
+        if not isinstance(raw, str):  # transport event (HTTP exchange finished without a response)
+            key = id_key(getattr(raw, "request_id", None))
+            if key is not None:
+                self.finished_without_response[key] = getattr(raw, "exchange", None)
+            return None
         return self._ingest(raw)
 
     def collect(self, duration: float) -> list[Message]:
@@ -304,9 +322,19 @@ class JsonRpcClient:
             if m is None:
                 if self.closed:
                     return None
+                if key in self.finished_without_response:
+                    # The exchange is over; give in-flight messages a moment.
+                    return self._late(key, 0.05)
                 continue
             if m.kind in ("response", "error") and m.has_id and id_key(m.id) == key:
                 return m
+
+    def _late(self, key, grace: float) -> Message | None:
+        for m in self.collect(grace):
+            if m.kind in ("response", "error") and m.has_id and id_key(m.id) == key:
+                return m
+        p = self.requests.get(key)
+        return p.responses[0] if p and p.responses else None
 
     def wait_all(self, ids: list[Json], timeout: float) -> dict[tuple, Message | None]:
         end = time.monotonic() + timeout
