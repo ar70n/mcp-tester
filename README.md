@@ -1,3 +1,128 @@
 # mcp-tester
 
-Black-box conformance and property-based fuzz testing for MCP servers. (README in progress.)
+Black-box conformance and property-based fuzz testing for
+[Model Context Protocol](https://modelcontextprotocol.io) (MCP) servers.
+
+`mcp-tester` starts an MCP server, talks to it as a client over the wire and
+reports every way in which the server deviates from the specification or
+misbehaves: protocol violations, crashes, hangs, dropped requests. Each finding
+comes with a **minimal reproducer**: the exact sequence of messages that
+triggers it, a plain-shell one-liner and a `mcp-tester replay` command.
+
+- **Spec-driven.** Every check cites the section and the requirement level
+  (MUST / SHOULD) it verifies. Targets the current revision, **2026-07-28**
+  (stateless: per-request `_meta`, `server/discover`, `resultType`, caching
+  hints), and the previous **2025-11-25** (`initialize` handshake), which many
+  servers still speak. Dual-era servers are tested in both eras.
+- **Black box, own JSON-RPC client.** No MCP SDK is used: the tester must be
+  able to send what no SDK would let it build (broken JSON, invalid UTF-8,
+  wrong id types, split writes...) and must not inherit the bugs of the SDKs it
+  tests.
+- **Property-based fuzzing** with [Hypothesis](https://hypothesis.works) and
+  [hypothesis-jsonschema](https://github.com/python-jsonschema/hypothesis-jsonschema):
+  tool arguments are generated from each tool's `inputSchema` (valid and
+  invalid), plus arbitrary envelopes, notifications, raw lines, `_meta` values
+  and cursors. Hypothesis shrinks every failure to a minimal case, which is then
+  re-run on a fresh server process to confirm it.
+
+Status: early (phase 1). stdio transport only; Streamable HTTP is next.
+
+## Install
+
+Requires Python 3.13+ and [uv](https://docs.astral.sh/uv/).
+
+```sh
+uv sync            # in a clone of this repository
+uv run mcp-tester --help
+```
+
+## Usage
+
+```sh
+# Run all checks and fuzzing against a server started over stdio
+mcp-tester run --stdio "npx -y @modelcontextprotocol/server-everything stdio" --out report/
+
+# Only some checks, no fuzzing
+mcp-tester run --stdio "uvx mcp-server-time" --checks 'jsonrpc.*' 'tools.*' --no-fuzz
+
+# Replay a reproducer from a report against a fresh server
+mcp-tester replay report/repro/003-modern-jsonrpc.single-response.json
+
+# List the checks with their spec references
+mcp-tester list-checks --markdown
+```
+
+Useful options of `run`:
+
+| Option | Meaning |
+|---|---|
+| `--era auto\|modern\|legacy` | Protocol era(s) to test (default: every era the server supports). |
+| `--exclude-tool GLOB` | Never call matching tools (tools with side effects outside a sandbox, network access...). |
+| `--slow-tool NAME:JSON` | A tool call taking a few seconds, for the cancellation checks (auto-detected when possible). |
+| `--timeout S` | Per-request timeout (default 10 s; fuzzing uses min(timeout, 5 s)). |
+| `--fuzz-examples N`, `--seed N` | Fuzzing budget per target (default 60) and seed (default 0, `-1` = random). |
+| `--memory-max 1G`, `--nice 10` | Resource limits for the server process (`systemd-run --user --scope`, when available). |
+| `--env K=V`, `--inherit-env` | The server gets a minimal environment by default, so it never sees your secrets. |
+| `--fail-on must` | Exit status 1 if there are findings at least this severe (`crash` > `must` > `should` > `suspicious`). |
+
+The output directory contains `report.md` (human), `report.json` (machine)
+and `repro/*.json` (one reproducer per finding).
+
+> **Safety.** Run servers only on data you can lose: the tester calls every
+> tool (except excluded ones) with valid and invalid arguments. Never point it
+> at production services. `examples/reference-servers.sh` shows how the
+> official reference servers are run in a sandbox.
+
+## How findings are graded
+
+| Severity | Meaning |
+|---|---|
+| `crash` | The server process died or stopped answering (hang). |
+| `must` | Violation of a MUST / MUST NOT of the MCP spec or JSON-RPC 2.0 (including silently dropping a request that has a valid id). |
+| `should` | Violation of a SHOULD / SHOULD NOT (e.g. wrong error code where the spec recommends one). |
+| `suspicious` | Not forbidden, but likely a bug (e.g. accepting arguments that violate the tool's own schema). |
+
+Besides the checks themselves, five **global invariants** are verified
+passively on every message the server sends during every check: stdout only
+carries valid MCP messages, no server-to-client requests on modern stdio, every
+response matches a request id, one response per request, well-formed
+JSON-RPC/error objects.
+
+## Fuzzing properties
+
+For every generated case:
+
+1. **P1** the server neither dies nor hangs;
+2. **P2** every request with a valid id gets exactly one response with that id;
+3. **P3** everything the server writes is well-formed JSON-RPC;
+4. **P4** afterwards, a well-formed liveness probe (`server/discover`, or
+   `ping` in the legacy era) still gets a *result*.
+
+## Architecture
+
+```
+src/mcp_tester/
+  transport/   raw message transport (stdio now; Streamable HTTP later, same interface)
+  client/      raw JSON-RPC client with passive anomaly detection; MCP session (era-aware)
+  checks/      registry of checks with spec metadata (id, section, level, severity)
+  fuzz/        Hypothesis strategies, properties and the fuzz driver
+  report/      findings model, reproducers, JSON/Markdown writers
+  schemas/     official MCP JSON Schemas (2026-07-28, 2025-11-25) used for shape validation
+  cli.py
+tests/
+  mock_server/buggy_server.py   MCP server with ~30 switchable, deliberate bugs
+```
+
+The test-suite runs the tester against the mock server: without bugs it must
+report nothing (no false positives, in the modern, legacy and dual eras); with
+each bug enabled, the check designed for it must fail (no false negatives), and
+the fuzzer must find and shrink the bugs that only random inputs reveal.
+
+```sh
+uv run pytest
+```
+
+## License
+
+MIT. The bundled MCP JSON Schemas belong to the MCP project (see
+`src/mcp_tester/schemas/NOTICE.md`).

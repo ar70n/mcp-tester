@@ -51,12 +51,12 @@ class Target:
 
 
 class Connection:
-    def __init__(self, target: Target, era: str | None, version: str | None = None):
+    def __init__(self, target: Target, era: str | None, version: str | None = None, id_prefix: str | None = None):
         self.target = target
         self.era = era
         self.version = version or (spec.MODERN_VERSION if era == "modern" else spec.LEGACY_VERSION)
         self.transport = target.new_transport()
-        self.client = JsonRpcClient(self.transport)
+        self.client = JsonRpcClient(self.transport, id_prefix=id_prefix)
         self.initialize_response: Message | None = None
         self._opened = False
         self.closed_by_tester = False

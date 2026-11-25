@@ -76,19 +76,21 @@ def cancel_in_flight(ctx: CheckContext) -> None:
         ctx.skip("no slow tool found (use --slow-tool NAME:JSON_ARGS)")
     name, args = slow
     conn = ctx.connect()
+    # Warm up first, so that start-up time is not mistaken for processing time.
+    method, params = probe(conn)
+    if conn.request(method, params) is None:
+        ctx.diagnose_silence(conn, "a liveness probe")
+        return
     msg = conn.build("tools/call", {"name": name, "arguments": args,
                                     **({"_meta": {**conn.meta(), "progressToken": "mcp-tester-p1"}}
                                        if ctx.era == "modern" else {"_meta": {"progressToken": "mcp-tester-p1"}})})
     conn.send(msg)
-    # Make sure the server is up and processing before cancelling.
     t_sent = time.monotonic()
-    first = conn.client.poll(conn.wait_timeout(2.0))
-    time.sleep(0.5)
+    conn.client.collect(0.5)  # let the call start (progress notifications may arrive)
     conn.client.notify("notifications/cancelled", {"requestId": msg["id"], "reason": "mcp-tester cancellation check"})
     t_cancel = time.monotonic()
     n_cancel = len(conn.client.messages)
     # Is the server still responsive while (maybe) cancelling?
-    method, params = probe(conn)
     pr = conn.request(method, params)
     if pr is None:
         ctx.diagnose_silence(conn, "a liveness probe sent right after cancelling an in-flight request")
@@ -110,8 +112,6 @@ def cancel_in_flight(ctx: CheckContext) -> None:
         ctx.fail(f"After notifications/cancelled, the server still sent {len(late)} message(s) ({', '.join(kinds)}) "
                  f"for the cancelled request.", severity=sev, conn=conn,
                  expected="no further messages for the cancelled request", observed=late[0].summary(300))
-    if first is None and not conn.client.messages:
-        ctx.note("server produced no output before cancellation")
     ctx.check_alive_after(conn, "cancelling an in-flight request")
 
 

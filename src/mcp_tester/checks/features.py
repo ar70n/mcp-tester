@@ -252,8 +252,11 @@ def call_malformed(ctx: CheckContext) -> None:
             continue
         if r.kind == "response":
             is_err = isinstance(r.result, dict) and r.result.get("isError") is True
-            if what == "null arguments" and not is_err:
-                continue  # many servers treat null as "no arguments"; not reported
+            if what == "null arguments":
+                # Treating null as "no arguments" is a common and harmless
+                # leniency; it is noted, not reported.
+                ctx.note("tools/call with null arguments was processed as if arguments were absent")
+                continue
             ctx.fail(f"tools/call with {what} returned a {'tool error result' if is_err else 'success result'} "
                      f"instead of a JSON-RPC error.", conn=conn, expected="JSON-RPC error -32602",
                      observed=r.summary(250), severity=Severity.SHOULD if is_err else Severity.SUSPICIOUS)

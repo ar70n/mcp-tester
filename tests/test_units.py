@@ -1,0 +1,56 @@
+"""Unit tests for the pieces that do not need a server."""
+
+from mcp_tester.client.jsonrpc import classify, encode, id_key
+from mcp_tester.fuzz.values import invalid_variants, minimal_instance
+from mcp_tester.report.model import Reproducer, SentMessage
+from mcp_tester.report.writers import redact
+from mcp_tester.validation import json_schema_problems, schema_errors
+
+
+def test_id_key_respects_json_types():
+    assert id_key(1) == id_key(1.0)
+    assert id_key(1) != id_key("1")
+    assert id_key(True) != id_key(1)
+
+
+def test_encode_handles_lone_surrogates():
+    data = encode({"s": "\ud800"})
+    assert b"\\ud800" in data
+
+
+def test_classify():
+    assert classify('{"jsonrpc":"2.0","id":1,"result":{}}')[1] == "response"
+    assert classify('{"jsonrpc":"2.0","method":"x"}')[1] == "notification"
+    assert classify('{"jsonrpc":"2.0","id":1,"method":"x"}')[1] == "request"
+    assert classify("not json")[1] == "invalid"
+    _, kind, problem = classify('{"jsonrpc":"2.0","id":1,"error":{"code":"x","message":1}}')
+    assert kind == "error" and "integer" in problem and "string" in problem
+
+
+def test_minimal_instance_and_invalid_variants():
+    schema = {"type": "object", "properties": {"a": {"type": "integer", "minimum": 5}, "u": {"type": "string",
+              "format": "uri"}, "e": {"enum": ["x", "y"]}}, "required": ["a", "u", "e"], "additionalProperties": False}
+    ok, inst = minimal_instance(schema)
+    assert ok and inst["a"] == 5 and inst["e"] == "x" and not inst["u"].startswith("http")
+    variants = invalid_variants(schema, inst, limit=10)
+    assert variants
+    descriptions = " ".join(d for d, _ in variants)
+    assert "missing required" in descriptions and "wrong type" in descriptions
+
+
+def test_schema_validation_helpers():
+    assert json_schema_problems({"type": "objekt"})
+    assert not json_schema_problems({"type": "object"})
+    assert schema_errors("modern", "DiscoverResult", {"supportedVersions": [], "capabilities": {}})
+
+
+def test_shell_reproducer_quotes_and_framing():
+    r = Reproducer(command="srv", cwd=None, env={}, sent=[SentMessage(0, "it's"), SentMessage(0.5, "ab", framed=False)],
+                   received=[], stderr_tail=[], process_status="running")
+    sh = r.shell()
+    assert "printf '%s\\n' 'it'\"'\"'s'" in sh and "sleep 0.5" in sh and "printf '%s' ab" in sh
+
+
+def test_redaction(monkeypatch):
+    monkeypatch.setenv("MY_API_KEY", "supersecretvalue123")
+    assert "supersecret" not in redact('{"env": "supersecretvalue123"}')

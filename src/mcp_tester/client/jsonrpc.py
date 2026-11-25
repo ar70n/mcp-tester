@@ -187,7 +187,7 @@ class JsonRpcClient:
                 obj = None
             if isinstance(obj, dict) and "id" in obj and "method" in obj:
                 key = id_key(obj["id"])
-                if key is not None:
+                if key is not None and key != ("null", None):
                     m = obj["method"] if isinstance(obj["method"], str) else None
                     self.requests.setdefault(key, PendingRequest(obj["id"], m, time.monotonic()))
         self.transport.send_raw(data)
@@ -197,7 +197,9 @@ class JsonRpcClient:
         register it so that its responses are correlated."""
         if track and isinstance(obj, dict) and "id" in obj:
             key = id_key(obj["id"])
-            if key is not None:
+            # A null id is not a valid MCP id: an error with id null is the
+            # "id could not be read" answer, never a response to *that* request.
+            if key is not None and key != ("null", None):
                 method = obj.get("method") if isinstance(obj.get("method"), str) else None
                 self.requests[key] = PendingRequest(obj["id"], method, time.monotonic())
         self.send_raw(encode(obj), track=False)

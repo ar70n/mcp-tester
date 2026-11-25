@@ -64,7 +64,7 @@ def replay(repro: Reproducer, target: Target, wait_after: float | None = None,
     conn.open(handshake=False)
     client: JsonRpcClient = conn.client
     t_prev = repro.sent[0].t if repro.sent else 0.0
-    expected_ids = []
+    expected_ids = []  # one entry per request sent (an id may legally be reused)
     try:
         for m in repro.sent:
             if keep_timing:
@@ -90,8 +90,20 @@ def replay(repro: Reproducer, target: Target, wait_after: float | None = None,
             client.wait_response(i, max(0.0, deadline - time.monotonic()))
         client.collect(repro.wait_after if wait_after is None else wait_after)
         status = conn.status()
-        missing = [i for i in expected_ids if not client.responses_for(i)]
-        dup = [i for i in expected_ids if len(client.responses_for(i)) > 1]
+        sent_count: dict = {}
+        for i in expected_ids:
+            sent_count[id_key(i)] = sent_count.get(id_key(i), 0) + 1
+        got_count: dict = {}
+        for m in client.messages:
+            if m.kind in ("response", "error") and m.has_id and m.id is not None:
+                got_count[id_key(m.id)] = got_count.get(id_key(m.id), 0) + 1
+        missing, dup = [], []
+        for i in dict.fromkeys(expected_ids):
+            k = id_key(i)
+            if got_count.get(k, 0) < sent_count[k]:
+                missing.append(i)
+            elif got_count.get(k, 0) > sent_count[k]:
+                dup.append(i)
         return {
             "received": [m.raw for m in client.messages],
             "stderr_tail": conn.transcript.stderr()[-20:],
@@ -100,7 +112,8 @@ def replay(repro: Reproducer, target: Target, wait_after: float | None = None,
             "requests": len(expected_ids),
             "missing_responses": missing,
             "duplicate_responses": dup,
-            "anomalies": [a.__dict__ for a in client.anomalies],
+            # duplicates are recomputed above per request sent (ids may be reused)
+            "anomalies": [a.__dict__ for a in client.anomalies if a.kind != "duplicate-response"],
         }
     finally:
         conn.close()
