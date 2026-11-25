@@ -308,6 +308,35 @@ def version_negotiation(ctx: CheckContext) -> None:
                  expected="error -32602 (protocolVersion is required by InitializeRequest)", observed=r.summary(300))
 
 
+@check("legacy.request-before-initialized", "Requests before notifications/initialized are handled without crashing",
+       section="2025-11-25 basic/lifecycle#initialization", url=spec.legacy_url("basic/lifecycle#initialization"),
+       level="-", severity=Severity.CRASH, eras=L,
+       requirement="After successful initialization, the client MUST send an initialized notification to indicate it "
+                   "is ready to begin normal operations. The server's handling of a request that arrives between the "
+                   "initialize response and that notification is not specified: any answer is acceptable, dying or "
+                   "hanging is not.")
+def request_before_initialized(ctx: CheckContext) -> None:
+    """initialize, then a list request *before* notifications/initialized,
+    then the notification and a ping. Which answer the early request gets
+    (result or error) is recorded as a note."""
+    method = "tools/list" if "tools" in ctx.caps else ("prompts/list" if "prompts" in ctx.caps else "resources/list")
+    conn = ctx.connect(handshake=False)
+    r = conn.initialize(ctx.version)
+    if r is None:
+        ctx.diagnose_silence(conn, "initialize")
+        return
+    if r.kind != "response":
+        ctx.skip("initialize failed")
+    early = ctx.expect_response(conn, conn.client.build_request(method, {}),
+                                f"{method} sent before notifications/initialized")
+    if early is None:
+        return
+    ctx.note(f"{method} before notifications/initialized got "
+             f"{'a result' if early.kind == 'response' else 'error ' + str((early.error or {}).get('code'))}")
+    conn.client.notify("notifications/initialized")
+    ctx.check_alive_after(conn, f"{method} sent before notifications/initialized")
+
+
 @check("legacy.request-before-initialize", "Requests before initialize are not processed",
        section=refs.LEGACY_FIRST.section, url=refs.LEGACY_FIRST.url, level="MUST", severity=Severity.SUSPICIOUS,
        eras=L, requirement=refs.LEGACY_FIRST.requirement)

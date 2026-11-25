@@ -40,9 +40,12 @@ CASES = {
     "ignore-cancel": ("modern", ["cancel.in-flight"], {"cancel.in-flight"}),
     "head-of-line": ("modern", ["concurrency.no-head-of-line-blocking"], {"concurrency.no-head-of-line-blocking"}),
     "legacy-echo-version": ("legacy", ["legacy.version-negotiation"], {"legacy.version-negotiation"}),
+    "crash-before-initialized": ("legacy", ["legacy.request-before-initialized"],
+                                 {"legacy.request-before-initialized"}),
 }
 
-CRASHES = {"crash-on-surrogate", "crash-on-deep-nesting", "crash-on-invalid-args", "bad-pagination", "cancel-crash"}
+CRASHES = {"crash-on-surrogate", "crash-on-deep-nesting", "crash-on-invalid-args", "bad-pagination", "cancel-crash",
+           "crash-before-initialized"}
 
 
 @pytest.mark.parametrize("bug", sorted(CASES))

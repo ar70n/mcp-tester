@@ -59,6 +59,7 @@ BUGS = {
     "ignore-cancel": "a cancelled 'sleep' still sends its result",
     "head-of-line": "'sleep' blocks the whole server while it runs",
     "legacy-echo-version": "initialize echoes back unsupported protocol versions",
+    "crash-before-initialized": "exits on a request between the initialize response and notifications/initialized",
 }
 
 TOOLS = [
@@ -108,6 +109,7 @@ class Server:
         self.bugs = bugs
         self.pinned = None if era == "dual" else era  # era of this process once decided
         self.initialized = False
+        self.initialize_answered = False
         self.out_lock = threading.Lock()
         self.cancelled: set = set()
         self.inflight: set = set()
@@ -243,6 +245,8 @@ class Server:
             self.pinned = "modern"
         if self.era() == "legacy":
             if not self.initialized and method != "ping":
+                if self.initialize_answered and "crash-before-initialized" in self.bugs:
+                    os._exit(6)
                 raise RpcError(-32600, "Server not initialized")
             if method == "ping":
                 return self.result(rid, {})
@@ -270,6 +274,7 @@ class Server:
             raise RpcError(-32602, "Invalid params: protocolVersion is required")
         if self.mode == "dual":
             self.pinned = "legacy"
+        self.initialize_answered = True
         if "legacy-echo-version" in self.bugs or requested in LEGACY_SUPPORTED:
             version = requested
         else:
