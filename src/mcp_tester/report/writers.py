@@ -126,6 +126,8 @@ def to_markdown(report) -> str:
                   f.message, ""]
         if f.spec:
             lines += [f"- **Spec:** [{f.spec.section}]({f.spec.url}) — {f.spec.level}: “{f.spec.requirement}”"]
+            if f.era == "legacy" and f.spec.section.startswith("2026-07-28"):
+                lines.append("  (legacy era: the equivalent requirement of the 2025-11-25 revision applies)")
         if f.expected:
             lines.append(f"- **Expected:** {f.expected}")
         if f.observed:

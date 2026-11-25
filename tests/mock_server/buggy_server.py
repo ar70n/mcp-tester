@@ -176,8 +176,10 @@ class Server:
             return
         method = msg.get("method")
         if msg.get("jsonrpc") != "2.0" or not isinstance(method, str):
-            if "result" in msg or "error" in msg:
+            if ("result" in msg or "error" in msg) and "method" not in msg:
                 return  # a response from the client: nothing to do
+            # (Found by the fuzzer: {"jsonrpc":null,"id":1,"method":"x","result":null}
+            # used to be mistaken for a client response and silently ignored.)
             self.error(rid if has_id else None, -32600, "Invalid Request")
             return
         extra = set(msg) - {"jsonrpc", "id", "method", "params"}
