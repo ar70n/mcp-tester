@@ -1,0 +1,115 @@
+"""Spec references used by several checks (section, link, level, text)."""
+
+from .. import spec
+from ..report.model import SpecRef
+
+J = spec.JSONRPC_SPEC
+
+JSONRPC_RESPONSE = SpecRef("JSON-RPC 2.0 §5 Response object", J + "#response_object", "MUST",
+                           "When a rpc call is made, the Server MUST reply with a Response, except for in the "
+                           "case of Notifications. [...] If there was an error in detecting the id in the Request "
+                           "object (e.g. Parse error/Invalid Request), it MUST be Null.")
+JSONRPC_ERRORS = SpecRef("JSON-RPC 2.0 §5.1 Error object", J + "#error_object", "-",
+                         "-32700 Parse error: Invalid JSON was received by the server. -32600 Invalid Request: The "
+                         "JSON sent is not a valid Request object. -32601 Method not found. -32602 Invalid params.")
+JSONRPC_NOTIFICATION = SpecRef("JSON-RPC 2.0 §4.1 Notification", J + "#notification", "MUST NOT",
+                               "The Server MUST NOT reply to a Notification.")
+MCP_NOTIFICATIONS = SpecRef("2026-07-28 basic/index#notifications", spec.url("basic/index#notifications"),
+                            "MUST NOT", "Notifications [...] The receiver MUST NOT send a response.")
+MCP_RESPONSES = SpecRef("2026-07-28 basic/index#responses", spec.url("basic/index#responses"), "MUST",
+                        "Result responses MUST include the same ID as the request they correspond to. "
+                        "Error responses MUST include the same ID as the request they correspond to (except "
+                        "in error cases where the ID could not be read due to a malformed request).")
+MCP_REQUEST_IDS = SpecRef("2026-07-28 basic/index#requests", spec.url("basic/index#requests"), "MUST",
+                          "Requests MUST include a string or integer ID. Unlike base JSON-RPC, the ID MUST NOT "
+                          "be null.")
+MCP_RESULT_TYPE = SpecRef("2026-07-28 basic/index#resulttype", spec.url("basic/index#resulttype"), "MUST",
+                          "The result MUST include a resultType field to indicate the type of the result.")
+MCP_META_REQUIRED = SpecRef("2026-07-28 basic/index#_meta", spec.url("basic/index#_meta"), "MUST",
+                            "A request missing any required field [io.modelcontextprotocol/protocolVersion, "
+                            "io.modelcontextprotocol/clientCapabilities] is malformed; the server MUST reject it "
+                            "with JSON-RPC error code -32602 (Invalid params).")
+MCP_SERVER_INFO = SpecRef("2026-07-28 basic/index#_meta (per-response fields)", spec.url("basic/index#_meta"),
+                          "SHOULD", "Servers SHOULD include io.modelcontextprotocol/serverInfo in every result's "
+                          "_meta, unless specifically configured not to do so.")
+MCP_VERSION_NEGOTIATION = SpecRef("2026-07-28 basic/versioning#protocol-version-negotiation",
+                                  spec.url("basic/versioning#protocol-version-negotiation"), "MUST",
+                                  "If the server does not implement the requested version [...] it MUST respond "
+                                  "with an UnsupportedProtocolVersionError listing the versions it does support "
+                                  "(code -32022, data.supported, data.requested).")
+MCP_DISCOVER = SpecRef("2026-07-28 server/discover", spec.url("server/discover"), "MUST",
+                       "server/discover lets a client query a server's supported protocol versions, "
+                       "capabilities, and identity. Servers MUST implement it.")
+MCP_CACHING = SpecRef("2026-07-28 server/utilities/caching", spec.url("server/utilities/caching"), "MUST",
+                      "Servers MUST include caching hints [ttlMs, cacheScope] on results with resultType "
+                      "\"complete\" returned by server/discover, tools/list, prompts/list, resources/list, "
+                      "resources/templates/list, resources/read. Servers MUST provide a ttlMs value that is >= 0.")
+MCP_INITIALIZE_MODERN_ONLY = SpecRef("2026-07-28 basic/versioning#backward-compatibility",
+                                     spec.url("basic/versioning#backward-compatibility-with-initialization-based-versions"),
+                                     "SHOULD", "A server that supports only modern versions SHOULD name the protocol "
+                                     "versions it supports in any error it returns to an initialize request.")
+STDIO_FRAMING = SpecRef("2026-07-28 basic/transports/stdio", spec.url("basic/transports/stdio"), "MUST",
+                        "Each message is a single JSON-RPC request, notification, or response. Messages are "
+                        "delimited by newlines.")
+STDIO_SHUTDOWN = SpecRef("2026-07-28 basic/transports/stdio#shutdown", spec.url("basic/transports/stdio#shutdown"),
+                         "SHOULD", "Servers SHOULD exit promptly when their standard input is closed or reads "
+                         "return end-of-file.")
+PAGINATION = SpecRef("2026-07-28 server/utilities/pagination#error-handling",
+                     spec.url("server/utilities/pagination#error-handling"), "SHOULD",
+                     "Invalid cursors SHOULD result in an error with code -32602 (Invalid params). Servers SHOULD "
+                     "provide stable cursors and handle invalid cursors gracefully.")
+TOOLS_ERRORS = SpecRef("2026-07-28 server/tools#error-handling", spec.url("server/tools#error-handling"), "-",
+                       "Protocol Errors (unknown tool, malformed requests that fail to satisfy the CallToolRequest "
+                       "schema, server errors) are returned as standard JSON-RPC errors [example: -32602]. Tool "
+                       "Execution Errors (API failures, input validation errors, business logic errors) are "
+                       "reported in tool results with isError: true.")
+TOOLS_VALIDATE_INPUT = SpecRef("2026-07-28 server/tools#security-considerations",
+                               spec.url("server/tools#security-considerations"), "MUST",
+                               "Servers MUST: Validate all tool inputs [...]")
+TOOLS_OUTPUT_SCHEMA = SpecRef("2026-07-28 server/tools#output-schema", spec.url("server/tools#output-schema"), "MUST",
+                              "If an output schema is provided: Servers MUST provide structured results that "
+                              "conform to this schema.")
+TOOLS_INPUT_SCHEMA = SpecRef("2026-07-28 server/tools#tool", spec.url("server/tools#tool"), "MUST",
+                             "inputSchema: JSON Schema defining expected parameters [...] MUST be a valid JSON "
+                             "Schema object (not null). Schemas MUST be valid according to their declared or "
+                             "default dialect (basic/index#schema-validation).")
+TOOLS_NAMES = SpecRef("2026-07-28 server/tools#tool-names", spec.url("server/tools#tool-names"), "SHOULD",
+                      "Tool names SHOULD be between 1 and 128 characters; SHOULD only contain A-Z, a-z, 0-9, _, -, "
+                      "and .; SHOULD be unique within a server.")
+TOOLS_ORDER = SpecRef("2026-07-28 server/tools#capabilities", spec.url("server/tools#capabilities"), "SHOULD",
+                      "Servers SHOULD return tools in a deterministic order.")
+RESOURCES_ERRORS = SpecRef("2026-07-28 server/resources#error-handling", spec.url("server/resources#error-handling"),
+                           "MUST", "If the requested resource does not exist, servers MUST return a JSON-RPC error "
+                           "with code -32602 (Invalid Params). Servers MUST NOT return an empty contents array for "
+                           "a non-existent resource.")
+LEGACY_RESOURCES_ERRORS = SpecRef("2025-11-25 server/resources#error-handling",
+                                  spec.legacy_url("server/resources#error-handling"), "SHOULD",
+                                  "Servers SHOULD return standard JSON-RPC errors for common failure cases: "
+                                  "Resource not found: -32002.")
+PROMPTS_ERRORS = SpecRef("2026-07-28 server/prompts#error-handling", spec.url("server/prompts#error-handling"),
+                         "SHOULD", "Servers SHOULD return standard JSON-RPC errors for common failure cases: "
+                         "Invalid prompt name: -32602; Missing required arguments: -32602.")
+CANCELLATION = SpecRef("2026-07-28 basic/patterns/cancellation#behavior-requirements",
+                       spec.url("basic/patterns/cancellation#behavior-requirements"), "SHOULD",
+                       "Invalid cancellation notifications SHOULD be ignored (unknown request IDs, already "
+                       "completed requests, malformed notifications).")
+STDIO_CANCELLATION = SpecRef("2026-07-28 basic/transports/stdio#cancellation",
+                             spec.url("basic/transports/stdio#cancellation"), "MUST NOT",
+                             "Servers SHOULD stop work on a cancelled request as soon as practical and MUST NOT "
+                             "send any further messages for it.")
+STATELESS = SpecRef("2026-07-28 basic/index#statelessness", spec.url("basic/index#statelessness"), "SHOULD",
+                    "Servers SHOULD be prepared to handle requests associated with multiple tasks, threads, or "
+                    "conversations; clients may interleave unrelated requests on the same transport.")
+LEGACY_LIFECYCLE = SpecRef("2025-11-25 basic/lifecycle#initialization", spec.legacy_url("basic/lifecycle#initialization"),
+                           "MUST", "The server MUST respond with its own capabilities and information "
+                           "(protocolVersion, capabilities, serverInfo).")
+LEGACY_VERSION_NEGOTIATION = SpecRef("2025-11-25 basic/lifecycle#version-negotiation",
+                                     spec.legacy_url("basic/lifecycle#version-negotiation"), "MUST",
+                                     "If the server supports the requested protocol version, it MUST respond with the "
+                                     "same version. Otherwise, the server MUST respond with another protocol version "
+                                     "it supports.")
+LEGACY_PING = SpecRef("2025-11-25 basic/utilities/ping", spec.legacy_url("basic/utilities/ping"), "MUST",
+                      "The receiver MUST respond promptly with an empty response.")
+LEGACY_FIRST = SpecRef("2025-11-25 basic/lifecycle#initialization", spec.legacy_url("basic/lifecycle#initialization"),
+                       "MUST", "The initialization phase MUST be the first interaction between client and server.")
+SCHEMA_SHAPE = "official MCP JSON Schema ({version}), #/$defs/{definition}"

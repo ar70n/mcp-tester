@@ -1,0 +1,32 @@
+[project]
+name = "mcp-tester"
+version = "0.1.0"
+description = "Black-box conformance and property-based fuzz testing for Model Context Protocol (MCP) servers"
+authors = [
+    { name = "Antonio Moroño" }
+]
+requires-python = ">=3.13"
+license = "MIT"
+readme = "README.md"
+dependencies = [
+    "hypothesis>=6.170.17",
+    "hypothesis-jsonschema>=0.23.2",
+    "jsonschema>=4.26.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-timeout>=2.4.0",
+]
+
+[project.scripts]
+mcp-tester = "mcp_tester.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+timeout = 600

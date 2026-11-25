@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.hypothesis/
+mcp-tester-report*/
+reports/
+dist/
+.env
+.env.*

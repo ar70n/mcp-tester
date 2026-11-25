@@ -1,0 +1,184 @@
+"""Command-line interface.
+
+    mcp-tester run --stdio "<command>" [options]
+    mcp-tester replay <repro.json> [--stdio "<command>"]
+    mcp-tester list-checks [--markdown]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import __version__
+
+
+def _kv(s: str) -> tuple[str, str]:
+    if "=" not in s:
+        raise argparse.ArgumentTypeError(f"expected KEY=VALUE, got {s!r}")
+    k, v = s.split("=", 1)
+    return k, v
+
+
+def _slow(s: str) -> tuple[str, dict]:
+    name, _, args = s.partition(":")
+    try:
+        return name, json.loads(args) if args else {}
+    except json.JSONDecodeError as e:
+        raise argparse.ArgumentTypeError(f"--slow-tool arguments must be JSON: {e}")
+
+
+def _target_args(p: argparse.ArgumentParser, required: bool = True) -> None:
+    p.add_argument("--stdio", required=required, metavar="CMD",
+                   help="command that starts the server (stdio transport)")
+    p.add_argument("--cwd", help="working directory for the server")
+    p.add_argument("--env", action="append", type=_kv, default=[], metavar="KEY=VALUE",
+                   help="environment variable for the server (repeatable)")
+    p.add_argument("--inherit-env", action="store_true",
+                   help="pass the tester's whole environment to the server (default: a minimal allowlist, "
+                        "so that secrets are not exposed to the server under test)")
+    p.add_argument("--timeout", type=float, default=10.0, help="per-request timeout in seconds (default 10)")
+    p.add_argument("--startup-timeout", type=float, default=30.0,
+                   help="patience for the first response after start (default 30)")
+    p.add_argument("--memory-max", default="1G",
+                   help="memory cap per server process via systemd-run (e.g. 512M; 'none' to disable)")
+    p.add_argument("--nice", type=int, default=10, help="nice level for the server (default 10)")
+
+
+def _make_target(a):
+    from .client.session import Target
+    from .transport.stdio import StdioConfig
+
+    cfg = StdioConfig(command=a.stdio, cwd=a.cwd, env=dict(a.env), nice=a.nice,
+                      memory_max=None if str(a.memory_max).lower() == "none" else a.memory_max,
+                      inherit_env=a.inherit_env)
+    return Target(cfg, timeout=a.timeout, startup_timeout=a.startup_timeout)
+
+
+def cmd_run(a) -> int:
+    from .checks import RunConfig
+    from .report.writers import write_report
+    from .runner import exit_code, run
+
+    target = _make_target(a)
+    config = RunConfig(exclude_tools=a.exclude_tool, slow_tool=a.slow_tool, large_message_mb=a.large_message_mb)
+    report = run(target, config, era=a.era, checks=a.checks, skip=a.skip, fuzz=not a.no_fuzz,
+                 fuzz_examples=a.fuzz_examples, fuzz_seed=a.seed, fuzz_targets=a.fuzz_target, quiet=a.quiet)
+    jp, mp = write_report(report, a.out)
+    c = report.counts()
+    print(f"findings: crash={c['crash']} must={c['must']} should={c['should']} suspicious={c['suspicious']}")
+    print(f"report: {mp}\n        {jp}")
+    return exit_code(report, a.fail_on)
+
+
+def cmd_replay(a) -> int:
+    from .report.reproducer import replay, reproducer_from_dict
+
+    path = Path(a.file)
+    data = json.loads(path.read_text("utf-8"))
+    repro = reproducer_from_dict(data)
+    if not a.stdio:
+        a.stdio = repro.command
+        if a.cwd is None:
+            a.cwd = repro.cwd
+        a.env = list((repro.env or {}).items()) + list(a.env)
+    target = _make_target(a)
+    finding = data.get("finding") or {}
+    if finding:
+        print(f"# {finding.get('check_id')}: {finding.get('message')}")
+        if finding.get("expected"):
+            print(f"# expected: {finding['expected']}")
+    print(f"# replaying {len(repro.sent)} message(s) against: {target.describe()}")
+    for m in repro.sent:
+        t = m.text if m.text is not None else f"<{len(m.to_bytes())} raw bytes>"
+        print(">>", t if len(t) < 400 else t[:400] + f"... [{len(t)} chars]")
+    out = replay(repro, target, wait_after=a.wait)
+    for r in out["received"]:
+        print("<<", r if len(r) < 400 else r[:400] + f"... [{len(r)} chars]")
+    print(f"# process: {out['process']}")
+    if out["stderr_tail"]:
+        print("# stderr (tail):")
+        for s in out["stderr_tail"][-8:]:
+            print("#   " + s[:300])
+    problems = []
+    if not out["alive"]:
+        problems.append(f"server process {out['process']}")
+    if out["missing_responses"]:
+        problems.append(f"no response for request id(s) {out['missing_responses']}")
+    if out["duplicate_responses"]:
+        problems.append(f"several responses for id(s) {out['duplicate_responses']}")
+    for an in out["anomalies"]:
+        problems.append(f"{an['kind']}: {an['detail']}")
+    if problems:
+        print("# generic invariant violations reproduced:")
+        for p in problems:
+            print("#  - " + p)
+        return 1
+    print("# no generic invariant violation (crash, hang, missing/duplicate response) reproduced; "
+          "compare the output above with the finding's 'expected'.")
+    return 0
+
+
+def cmd_list_checks(a) -> int:
+    from .checks import REGISTRY
+
+    if a.markdown:
+        print("| Check | Eras | Severity | Level | Spec section |\n|---|---|---|---|---|")
+        for c in REGISTRY.values():
+            print(f"| `{c.id}` — {c.title} | {', '.join(c.eras)} | {c.severity.value} | {c.spec.level} | "
+                  f"[{c.spec.section}]({c.spec.url}) |")
+        return 0
+    for c in REGISTRY.values():
+        print(f"{c.id:42} {c.severity.value:10} {'/'.join(c.eras):13} {c.title}")
+        print(f"{'':42} {c.spec.section}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="mcp-tester", description="Black-box conformance and fuzz testing for MCP "
+                                 "servers (spec 2026-07-28, legacy 2025-11-25).")
+    ap.add_argument("--version", action="version", version=f"mcp-tester {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run", help="run conformance checks and fuzzing against a server")
+    _target_args(r)
+    r.add_argument("--out", default="mcp-tester-report", help="output directory (default ./mcp-tester-report)")
+    r.add_argument("--era", choices=["auto", "modern", "legacy"], default="auto",
+                   help="protocol era(s) to test (default: every era the server supports)")
+    r.add_argument("--checks", nargs="*", metavar="GLOB", help="only run checks matching these patterns")
+    r.add_argument("--skip", nargs="*", metavar="GLOB", help="skip checks matching these patterns")
+    r.add_argument("--exclude-tool", action="append", default=[], metavar="GLOB",
+                   help="never call tools whose name matches (repeatable); use for tools with side effects "
+                        "outside the sandbox or network access")
+    r.add_argument("--slow-tool", type=_slow, metavar="NAME:JSON",
+                   help='a tool call that takes a few seconds, for cancellation checks, e.g. sleep:{"s":5}')
+    r.add_argument("--large-message-mb", type=float, default=4.0)
+    r.add_argument("--no-fuzz", action="store_true", help="skip property-based fuzzing")
+    r.add_argument("--fuzz-examples", type=int, default=60, help="examples per fuzz target (default 60)")
+    r.add_argument("--fuzz-target", action="append", metavar="NAME", help="only these fuzz targets")
+    r.add_argument("--seed", type=int, default=0, help="fuzzing seed (default 0; -1 for random)")
+    r.add_argument("--fail-on", choices=["crash", "must", "should", "suspicious", "never"], default="must",
+                   help="exit with status 1 if there are findings this severe or worse (default must)")
+    r.add_argument("-q", "--quiet", action="store_true")
+    r.set_defaults(func=cmd_run)
+
+    rp = sub.add_parser("replay", help="replay a reproducer file against a fresh server")
+    rp.add_argument("file")
+    _target_args(rp, required=False)
+    rp.add_argument("--wait", type=float, default=None, help="seconds to listen after the last message")
+    rp.set_defaults(func=cmd_replay)
+
+    lc = sub.add_parser("list-checks", help="list the registered checks")
+    lc.add_argument("--markdown", action="store_true")
+    lc.set_defaults(func=cmd_list_checks)
+
+    a = ap.parse_args(argv)
+    if getattr(a, "seed", 0) == -1:
+        a.seed = None
+    return a.func(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

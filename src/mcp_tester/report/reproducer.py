@@ -1,0 +1,106 @@
+"""Build reproducers from connection transcripts, and replay them."""
+
+from __future__ import annotations
+
+import base64
+import time
+
+from ..client.jsonrpc import JsonRpcClient, classify, id_key
+from ..client.session import Connection, Target
+from ..transport.base import TransportClosed
+from .model import Reproducer, SentMessage
+
+MAX_RECEIVED_IN_REPRO = 40
+MAX_RECEIVED_CHARS = 4000
+
+
+def _clip(s: str, n: int = MAX_RECEIVED_CHARS) -> str:
+    return s if len(s) <= n else s[:n] + f"... [{len(s) - n} more chars]"
+
+
+def from_connection(conn: Connection, upto_sent: int | None = None) -> Reproducer:
+    """Reproducer with the exact bytes sent on ``conn`` (optionally only the
+    first ``upto_sent`` messages) and what the server answered."""
+    cfg = conn.target.stdio
+    sent_events = conn.transcript.sent_events()
+    if upto_sent is not None:
+        sent_events = sent_events[:upto_sent]
+    sent = []
+    for ev in sent_events:
+        data = ev.data if ev.data is not None else ev.raw.encode("utf-8", "surrogatepass")
+        try:
+            text = data.decode("utf-8")
+            sent.append(SentMessage(t=round(ev.t, 3), text=text, framed=ev.framed))
+        except UnicodeDecodeError:
+            sent.append(SentMessage(t=round(ev.t, 3), b64=base64.b64encode(data).decode("ascii"), framed=ev.framed))
+    received = [_clip(r) for r in conn.transcript.received()[:MAX_RECEIVED_IN_REPRO]]
+    stderr = [_clip(s, 500) for s in conn.transcript.stderr()[-15:]]
+    return Reproducer(
+        command=cfg.command_str(),
+        cwd=cfg.cwd,
+        env=dict(cfg.env),
+        sent=sent,
+        received=received,
+        stderr_tail=stderr,
+        process_status=conn.status().describe(),
+        wait_after=max(2.0, min(conn.target.timeout, 10.0)),
+    )
+
+
+def reproducer_from_dict(d: dict) -> Reproducer:
+    sent = [SentMessage(**m) for m in d["sent"]]
+    keys = {"command", "cwd", "env", "received", "stderr_tail", "process_status", "wait_after",
+            "file", "verified_fresh"}
+    return Reproducer(sent=sent, **{k: d.get(k) for k in keys if k in d})
+
+
+def replay(repro: Reproducer, target: Target, wait_after: float | None = None,
+           keep_timing: bool = True) -> dict:
+    """Send the recorded messages to a fresh server and observe.
+
+    Returns a dict with the transcript and generic verdicts (did the server
+    die/hang, did every request get exactly one response with its id)."""
+    conn = Connection(target, era=None)
+    conn.open(handshake=False)
+    client: JsonRpcClient = conn.client
+    t_prev = repro.sent[0].t if repro.sent else 0.0
+    expected_ids = []
+    try:
+        for m in repro.sent:
+            if keep_timing:
+                gap = m.t - t_prev
+                if gap > 0:
+                    # drain while waiting, so we do not miss anything
+                    client.collect(min(gap, 30.0))
+            t_prev = m.t
+            data = m.to_bytes()
+            obj, kind, _ = classify(data.decode("utf-8", "replace"))
+            if kind == "request" and isinstance(obj, dict) and id_key(obj.get("id")) is not None:
+                expected_ids.append(obj.get("id"))
+            try:
+                if m.framed:
+                    client.send_raw(data, track=True)
+                else:
+                    conn.transport.send_raw(data, framed=False)
+            except TransportClosed:
+                break
+        # Wait for responses (startup can be slow), then a quiet period.
+        deadline = time.monotonic() + max(target.startup_timeout, 5.0)
+        for i in expected_ids:
+            client.wait_response(i, max(0.0, deadline - time.monotonic()))
+        client.collect(repro.wait_after if wait_after is None else wait_after)
+        status = conn.status()
+        missing = [i for i in expected_ids if not client.responses_for(i)]
+        dup = [i for i in expected_ids if len(client.responses_for(i)) > 1]
+        return {
+            "received": [m.raw for m in client.messages],
+            "stderr_tail": conn.transcript.stderr()[-20:],
+            "process": status.describe(),
+            "alive": status.alive,
+            "requests": len(expected_ids),
+            "missing_responses": missing,
+            "duplicate_responses": dup,
+            "anomalies": [a.__dict__ for a in client.anomalies],
+        }
+    finally:
+        conn.close()
