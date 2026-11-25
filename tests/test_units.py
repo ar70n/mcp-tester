@@ -54,3 +54,22 @@ def test_shell_reproducer_quotes_and_framing():
 def test_redaction(monkeypatch):
     monkeypatch.setenv("MY_API_KEY", "supersecretvalue123")
     assert "supersecret" not in redact('{"env": "supersecretvalue123"}')
+
+
+class _NullTransport:
+    def send_raw(self, data, framed=True):
+        self.last = data
+
+
+def test_deeply_nested_raw_request_is_still_correlated():
+    """Regression: our own json.loads hits RecursionError on 100k levels, so
+    the id must be read from the message prefix (else the server's correct
+    answer is reported as a response to an unknown id)."""
+    from mcp_tester.client.jsonrpc import JsonRpcClient, id_key
+
+    c = JsonRpcClient(_NullTransport())
+    depth = 100_000
+    c.send_raw('{"jsonrpc":"2.0","id":3,"method":"ping","params":{"x":' + "[" * depth + "]" * depth + "}}")
+    assert id_key(3) in c.requests
+    c._ingest('{"jsonrpc":"2.0","id":3,"result":{}}')
+    assert not c.anomalies

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -23,6 +24,9 @@ from typing import Any
 from ..transport.base import Transport, TransportClosed
 
 Json = Any
+
+
+_LEADING_ID = re.compile(r'\{"jsonrpc":"2\.0","id":(?:(-?\d+|"[^"\\]*")),"method":"([^"\\]*)"')
 
 
 def encode(obj: Json) -> bytes:
@@ -184,7 +188,10 @@ class JsonRpcClient:
             try:
                 obj = json.loads(data)
             except (ValueError, RecursionError):
-                obj = None
+                # Too deep for our own parser (or broken on purpose): still
+                # try to read a leading id so that its answer is correlated.
+                m = _LEADING_ID.match(data[:200].decode("utf-8", "replace"))
+                obj = {"id": json.loads(m.group(1)), "method": m.group(2)} if m else None
             if isinstance(obj, dict) and "id" in obj and "method" in obj:
                 key = id_key(obj["id"])
                 if key is not None and key != ("null", None):
