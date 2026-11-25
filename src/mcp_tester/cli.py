@@ -136,6 +136,26 @@ def cmd_list_checks(a) -> int:
     return 0
 
 
+def cmd_summarize(a) -> int:
+    """One Markdown table row per report.json (for comparing servers)."""
+    print("| Server | Version | Eras | Checks pass/fail/skip/err | crash | must | should | suspicious "
+          "| Fuzz examples (failures) | Time |")
+    print("|---|---|---|---|---|---|---|---|---|---|")
+    for path in a.reports:
+        d = json.loads(Path(path).read_text("utf-8"))
+        srv = d.get("server") or {}
+        info = srv.get("server_info") or {}
+        ch, fi = d["summary"]["checks"], d["summary"]["findings"]
+        fz = d.get("fuzz") or []
+        ex = sum(s["examples"] for s in fz)
+        fails = sum(s["failures"] for s in fz)
+        print(f"| {info.get('name', Path(path).parent.name)} | {info.get('version', '?')} | "
+              f"{', '.join(srv.get('eras') or [])} | {ch['pass']}/{ch['fail']}/{ch['skip']}/{ch['error']} | "
+              f"{fi['crash']} | {fi['must']} | {fi['should']} | {fi['suspicious']} | {ex} ({fails}) | "
+              f"{d['duration_s'] / 60:.0f} min |")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="mcp-tester", description="Black-box conformance and fuzz testing for MCP "
                                  "servers (spec 2026-07-28, legacy 2025-11-25).")
@@ -169,6 +189,10 @@ def main(argv: list[str] | None = None) -> int:
     _target_args(rp, required=False)
     rp.add_argument("--wait", type=float, default=None, help="seconds to listen after the last message")
     rp.set_defaults(func=cmd_replay)
+
+    sm = sub.add_parser("summarize", help="Markdown table summarising several report.json files")
+    sm.add_argument("reports", nargs="+")
+    sm.set_defaults(func=cmd_summarize)
 
     lc = sub.add_parser("list-checks", help="list the registered checks")
     lc.add_argument("--markdown", action="store_true")
