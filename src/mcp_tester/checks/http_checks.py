@@ -417,13 +417,18 @@ def legacy_session(ctx: CheckContext) -> None:
                  expected="visible ASCII only", observed=repr(sid))
     ping = conn.client.build_request("ping")
     ex = xpost(ctx, conn, ping, drop=("Mcp-Session-Id",), what="a request without Mcp-Session-Id")
-    if ex is not None and ex.status != 400:
+    requires = ex is None or not (200 <= ex.status < 300 and ex.jsonrpc_error_code() is None)
+    if not requires:
+        # The id is issued but not required (e.g. a stateless handler that mints ids for analytics):
+        # the 400/404 expectations are for servers that require sessions.
+        ctx.note("the server serves requests without Mcp-Session-Id: sessions are not required")
+    elif ex is not None and ex.status != 400:
         ctx.fail(f"A request without Mcp-Session-Id (session-based server) was answered HTTP {ex.status} "
                  "instead of 400.", severity=Severity.SHOULD, conn=conn, expected="400 Bad Request",
                  observed=ex.summary(250))
     ex = xpost(ctx, conn, conn.client.build_request("ping"), headers={"Mcp-Session-Id": "mcp-tester-unknown-session"},
                what="a request with an unknown Mcp-Session-Id")
-    if ex is not None and ex.status != 404:
+    if requires and ex is not None and ex.status != 404:
         ctx.fail(f"A request with an unknown Mcp-Session-Id was answered HTTP {ex.status} instead of 404 (the "
                  "client's signal to start a new session).", severity=Severity.SHOULD, conn=conn,
                  expected="404 Not Found", observed=ex.summary(250))
