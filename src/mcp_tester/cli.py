@@ -44,6 +44,10 @@ def _target_args(p: argparse.ArgumentParser, required: bool = True) -> None:
     p.add_argument("--port", type=int, help="port of the --http-cmd server (default: a free port)")
     p.add_argument("--path", default="/mcp", help="MCP endpoint path for --http-cmd (default /mcp)")
     p.add_argument("--origin", help="send this Origin header on every HTTP request (default: none)")
+    p.add_argument("--public-server", action="store_true",
+                   help="the server under test is a public, auth-gated deployment (not a localhost binding): "
+                        "treat Origin validation (DNS-rebinding protection) as advisory rather than required. "
+                        "Auto-enabled when an Authorization header is set.")
     p.add_argument("--header", action="append", default=[], metavar="'NAME: VALUE'",
                    help="extra HTTP header on every request (repeatable), e.g. 'Authorization: Bearer x' or "
                         "'Host: localhost:3111'; credential-like values are treated as secrets")
@@ -124,7 +128,8 @@ def cmd_run(a) -> int:
     from .transport.http import stop_all_servers
 
     target = _make_target(a)
-    config = RunConfig(exclude_tools=a.exclude_tool, slow_tool=a.slow_tool, large_message_mb=a.large_message_mb)
+    config = RunConfig(exclude_tools=a.exclude_tool, slow_tool=a.slow_tool, large_message_mb=a.large_message_mb,
+                       public_server=a.public_server)
     try:
         report = run(target, config, era=a.era, checks=a.checks, skip=a.skip, fuzz=not a.no_fuzz,
                      fuzz_examples=a.fuzz_examples, fuzz_seed=a.seed, fuzz_targets=a.fuzz_target, quiet=a.quiet)

@@ -67,6 +67,7 @@ class RunConfig:
     slow_tool: tuple[str, dict] | None = None  # for cancellation checks
     large_message_mb: float = 4.0
     deep_nesting: int = 100_000
+    public_server: bool = False  # auth-gated public deployment: Origin validation is advisory, not required
 
 
 class CheckContext:

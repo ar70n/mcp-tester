@@ -320,6 +320,14 @@ def concurrent_requests(ctx: CheckContext) -> None:
         if not conn.status().alive:
             ctx.check_alive_after(conn, "30 concurrent requests")
             return
+        # A genuinely dropped/mis-correlated response never arrives; a merely
+        # slow server (loaded CPU) answers late. Grant a generous grace wait on
+        # just the stragglers before declaring a drop, so we don't flap under
+        # load without weakening detection: a server that truly drops a response
+        # stays missing no matter how long we wait.
+        conn.client.wait_all(missing, max(conn.wait_timeout() * 6, 15.0))
+        missing = [rid for rid in missing if not conn.client.responses_for(rid)]
+    if missing:
         ctx.fail(f"{len(missing)} of 30 concurrent requests got no response (ids {missing[:5]}...).", conn=conn,
                  expected="30 responses", observed=f"{30 - len(missing)} responses")
     for rid, kind in sent:

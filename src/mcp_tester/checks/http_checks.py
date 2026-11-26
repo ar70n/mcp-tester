@@ -288,7 +288,14 @@ def notification_accepted(ctx: CheckContext) -> None:
 def origin(ctx: CheckContext) -> None:
     """Only the Origin is foreign (``http://mcp-tester.invalid``): Host is
     the real one. The conformance suites change Host and Origin together,
-    which tests Host validation instead."""
+    which tests Host validation instead.
+
+    Origin validation is a MUST for servers that bind to localhost (the
+    DNS-rebinding threat model). A public, auth-gated deployment (e.g. one
+    reached with an Authorization header) legitimately accepts any Origin
+    because the bearer token, not the Origin, is the gate: there we downgrade
+    the non-403 to an advisory rather than a failure, to avoid a false
+    positive. Pass --public-server, or set an Authorization header, to opt in."""
     conn = ctx.connect(handshake=ctx.era == "legacy")
     if ctx.era == "modern":
         conn.liveness()
@@ -298,8 +305,23 @@ def origin(ctx: CheckContext) -> None:
     ex = xpost(ctx, conn, body, headers={"Origin": "http://mcp-tester.invalid"},
                what="a request with Origin: http://mcp-tester.invalid")
     if ex is not None and ex.status != 403:
-        ctx.fail(f"A request with a foreign Origin was answered HTTP {ex.status} instead of 403 (no DNS-rebinding "
-                 "protection).", conn=conn, expected="403 Forbidden", observed=ex.summary(300))
+        has_auth = any(k.lower() == "authorization" for k in _http_headers(ctx))
+        public = ctx.config.public_server or has_auth
+        if public:
+            why = "an Authorization header is set" if has_auth else "--public-server was given"
+            ctx.fail(f"A request with a foreign Origin was answered HTTP {ex.status} instead of 403. The server "
+                     f"looks like a public auth-gated deployment ({why}), where accepting any Origin is expected; "
+                     "if it is actually a localhost server, this is missing DNS-rebinding protection.",
+                     severity=Severity.SUSPICIOUS, conn=conn, expected="403 Forbidden (for a localhost server)",
+                     observed=ex.summary(300))
+        else:
+            ctx.fail(f"A request with a foreign Origin was answered HTTP {ex.status} instead of 403 (no DNS-rebinding "
+                     "protection).", conn=conn, expected="403 Forbidden", observed=ex.summary(300))
+
+
+def _http_headers(ctx: CheckContext) -> dict:
+    http = getattr(ctx.target, "http", None)
+    return getattr(http, "extra_headers", {}) or {}
 
 
 @check("http.malformed-body", "Malformed or empty bodies get a 4xx with a JSON-RPC error, never a 5xx or a hang",
