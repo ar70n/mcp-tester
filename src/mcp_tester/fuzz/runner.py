@@ -50,6 +50,10 @@ P_REFS = {
 }
 
 
+# Methods whose handlers run server code that may do slow I/O.
+HANDLER_METHODS = {"tools/call", "resources/read", "prompts/get", "completion/complete", "subscriptions/listen"}
+QUICK_FIRST_WAIT = 1.0  # seconds, for protocol-only cases
+
 # Ids of the tester's own requests (prelude, liveness probes) in fuzzing:
 # distinctive strings, so that they never collide with generated ids (which
 # Hypothesis shrinks towards 0/1/"0") and every reproducer stays unambiguous.
@@ -113,7 +117,15 @@ def execute(conn: Connection, case: Case, timeout: float, era: str) -> None:
         else:
             client.send(m)
     ids = _valid_request_ids(case.messages)
-    deadline = time.monotonic() + timeout
+    # Adaptive wait: requests that only touch the protocol layer (no tool,
+    # resource or prompt code, which may do slow I/O) are answered in
+    # milliseconds by any healthy server. Waiting the full timeout for each
+    # dropped one made shrinking cost ~10 s per example on servers that drop
+    # invalid messages. For those, probe early and judge against the measured
+    # round trip instead (see the "slow" branch below for the margin).
+    protocol_only = all(not (isinstance(m, dict) and m.get("method") in HANDLER_METHODS) for m in case.messages)
+    first_wait = min(timeout, QUICK_FIRST_WAIT) if protocol_only else timeout
+    deadline = time.monotonic() + first_wait
     for i in ids:
         client.wait_response(i, max(0.0, deadline - time.monotonic()))
     missing = [i for i in ids if not client.responses_for(i)]
@@ -125,16 +137,20 @@ def execute(conn: Connection, case: Case, timeout: float, era: str) -> None:
         st = conn.status()
         if not st.alive:
             raise ServerDied(f"server process {st.describe()}", case)
+        t_probe = time.monotonic()
         ok, r = conn.liveness(timeout)
+        rtt = time.monotonic() - t_probe
         if r is None:
             st = conn.status()
             if not st.alive:
                 raise ServerDied(f"server process {st.describe()}", case)
             conn.transport.mark_unhealthy()
             raise ServerHung("server stopped answering (request and liveness probe timed out)", case)
-        # Alive: give the original request a little longer before calling it dropped.
+        # Alive: give the original request a little longer before calling it
+        # dropped (protocol-only cases: 1 s + 10 round trips; others: a full timeout).
+        grace = min(timeout, 1.0 + 10 * rtt) if protocol_only else timeout
         for i in missing:
-            client.wait_response(i, timeout)
+            client.wait_response(i, grace)
         missing = [i for i in ids if not client.responses_for(i)]
         if missing:
             raise ResponseDropped(f"no response to request id {missing[0]!r} (server still alive)", case)

@@ -54,6 +54,8 @@ def _target_args(p: argparse.ArgumentParser, required: bool = True) -> None:
                         "internal network without Internet access for HTTP, memory/CPU limits, read-only root")
     p.add_argument("--docker-arg", action="append", default=[], metavar="ARG",
                    help="extra argument for 'docker run' (repeatable), e.g. --docker-arg=--tmpfs=/data")
+    p.add_argument("--docker-memory", default="1g", metavar="SIZE",
+                   help="container memory (and swap) cap in --docker mode (default 1g)")
     p.add_argument("--cwd", help="working directory for the server")
     p.add_argument("--env", action="append", type=_kv, default=[], metavar="KEY=VALUE",
                    help="environment variable for the server (repeatable)")
@@ -86,7 +88,7 @@ def _make_target(a):
                           inherit_env=a.inherit_env)
     if getattr(a, "docker", None) and cfg is not None:
         from .transport.docker import DockerOptions, dockerize
-        opts = DockerOptions(image=a.docker, network="none" if a.stdio else "internal", memory=memory_max or "1g",
+        opts = DockerOptions(image=a.docker, network="none" if a.stdio else "internal", memory=a.docker_memory,
                              extra=list(a.docker_arg))
         cfg = dockerize(cfg, opts, http=not a.stdio)
     from .report.writers import SECRET_NAME, register_secret

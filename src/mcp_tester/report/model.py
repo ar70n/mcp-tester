@@ -45,10 +45,47 @@ class SentMessage:
     framed: bool = True  # False: sent without the trailing newline
     http: dict | None = None  # HTTP: {"method": "POST", "headers": [[name, value], ...]}
 
+    MAX_EMBED = 8192  # bytes of a message embedded in report.json; longer ones are clipped there
+
     def to_bytes(self) -> bytes:
         if self.b64 is not None:
             return base64.b64decode(self.b64)
         return (self.text or "").encode("utf-8", errors="surrogatepass")
+
+    def to_dict(self) -> dict:
+        """Clipped view for the embedded reproducer (the repro/*.json file
+        keeps the exact bytes). A 4 MiB fuzz payload must not bloat the
+        report by being duplicated in every finding."""
+        return self._dict(clip=True)
+
+    def exact_dict(self) -> dict:
+        """Full, replayable view (for the repro/*.json file)."""
+        return self._dict(clip=False)
+
+    def _dict(self, clip: bool) -> dict:
+        d = {"t": self.t, "framed": self.framed}
+        if self.http is not None:
+            d["http"] = self.http
+        if not clip:
+            if self.b64 is not None:
+                d["b64"] = self.b64
+            else:
+                d["text"] = self.text
+            return d
+        if self.b64 is not None:
+            raw = base64.b64decode(self.b64)
+            d["b64"] = self.b64 if len(raw) <= self.MAX_EMBED else None
+            if d["b64"] is None:
+                d["b64_clipped"] = base64.b64encode(raw[:self.MAX_EMBED]).decode()
+                d["bytes"] = len(raw)
+        else:
+            t = self.text or ""
+            if len(t) <= self.MAX_EMBED:
+                d["text"] = t
+            else:
+                d["text_clipped"] = t[:self.MAX_EMBED]
+                d["chars"] = len(t)
+        return d
 
 
 @dataclass
@@ -118,6 +155,13 @@ class Reproducer:
 
     def to_dict(self) -> dict:
         d = asdict(self)
+        d["sent"] = [m.to_dict() for m in self.sent]  # clipped embedding (repro/*.json keeps exact bytes)
+        d["shell"] = self.shell()
+        return d
+
+    def exact_dict(self) -> dict:
+        d = asdict(self)
+        d["sent"] = [m.exact_dict() for m in self.sent]
         d["shell"] = self.shell()
         return d
 

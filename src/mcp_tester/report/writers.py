@@ -55,8 +55,43 @@ def write_reproducers(findings: list[Finding], out: Path) -> None:
         path = d / name
         f.reproducer.file = str(Path("repro") / name)
         payload = {"finding": {k: v for k, v in f.to_dict().items() if k != "reproducer"},
-                   **f.reproducer.to_dict()}
+                   **f.reproducer.exact_dict()}
         path.write_text(redact(json.dumps(payload, indent=2, ensure_ascii=False)), "utf-8")
+
+
+def _norm_msg(msg: str) -> str:
+    """A finding message with ids, numbers and quoted strings blanked, so
+    that the same defect seen on different inputs collapses to one key."""
+    msg = re.sub(r"'[^']*'|\"[^\"]*\"", "<s>", msg)
+    msg = re.sub(r"-?\d+(\.\d+)?", "<n>", msg)
+    return msg.strip()
+
+
+def root_cause_groups(findings: list) -> list[dict]:
+    """Group raw findings by (check id, normalised message): one defect shows
+    up as many raw findings (per variant, per era, per fuzz target). The
+    report keeps every finding, and this gives the deduplicated view."""
+    groups: dict = {}
+    order: list = []
+    for f in findings:
+        base = f.check_id.split(".fuzz.")[0]
+        key = (base.rsplit(".", 1)[0] if base.startswith("fuzz.") else base, _norm_msg(f.message), f.severity.value)
+        if key not in groups:
+            groups[key] = {"check_id": key[0], "severity": f.severity.value, "pattern": key[1],
+                           "count": 0, "eras": set(), "examples": []}
+            order.append(key)
+        g = groups[key]
+        g["count"] += 1
+        g["eras"].add(f.era)
+        if len(g["examples"]) < 3:
+            g["examples"].append(f.message)
+    out = []
+    for key in order:
+        g = groups[key]
+        g["eras"] = sorted(e for e in g["eras"] if e)
+        out.append(g)
+    out.sort(key=lambda g: (list(Severity).index(Severity(g["severity"])), -g["count"]))
+    return out
 
 
 def to_json(report) -> dict:
@@ -72,7 +107,9 @@ def to_json(report) -> dict:
         "summary": {
             "findings": report.counts(),
             "checks": {s.value: sum(1 for r in report.results if r.status is s) for s in Status},
+            "root_causes": len(root_cause_groups(findings)),
         },
+        "root_causes": root_cause_groups(findings),
         "findings": [f.to_dict() for f in findings],
         "checks": [r.to_dict() for r in report.results],
         "fuzz": report.fuzz_stats,
@@ -126,6 +163,14 @@ def to_markdown(report) -> str:
             f"{s['era']}/{s['target']}: {s['examples']} examples, {s['failures']} failure(s)"
             for s in report.fuzz_stats)]
     findings = report.all_findings()
+    groups = root_cause_groups(findings)
+    if groups:
+        lines += ["", "## Findings grouped by root cause", "",
+                  f"{len(findings)} raw finding(s) collapse to {len(groups)} distinct issue(s):", "",
+                  "| # | Severity | Check | Eras | Raw | Pattern |", "|---|---|---|---|---|---|"]
+        for i, g in enumerate(groups, 1):
+            lines.append(f"| {i} | {g['severity']} | `{g['check_id']}` | {', '.join(g['eras'])} | {g['count']} | "
+                         f"{g['pattern'][:80].replace('|', '/')} |")
     lines += ["", "## Findings", ""]
     if not findings:
         lines.append("No findings.")
