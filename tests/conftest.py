@@ -11,6 +11,7 @@ import pytest
 from mcp_tester.checks import RunConfig
 from mcp_tester.client.session import Target
 from mcp_tester.runner import run
+from mcp_tester.transport.http import HttpConfig
 from mcp_tester.transport.stdio import StdioConfig
 
 MOCK = Path(__file__).parent / "mock_server" / "buggy_server.py"
@@ -29,10 +30,22 @@ def mock_target(era: str = "modern", bugs=(), timeout: float = 2.0) -> Target:
     return Target(cfg, timeout=timeout, startup_timeout=10.0, quiet_period=0.3)
 
 
+def mock_http_target(era: str = "modern", bugs=(), timeout: float = 2.0) -> Target:
+    cmd = mock_command(era, bugs) + " --transport http --port {port}"
+    srv = StdioConfig(command=cmd, nice=None, memory_max=None)
+    http = HttpConfig(url="http://127.0.0.1:{port}/mcp", server=srv, ready_timeout=20.0)
+    return Target(None, timeout=timeout, startup_timeout=10.0, quiet_period=0.3, http=http)
+
+
 def run_mock(era="modern", bugs=(), checks=None, fuzz=False, fuzz_examples=30, fuzz_targets=None,
-             timeout=2.0, config: RunConfig | None = None, run_era="auto"):
-    return run(mock_target(era, bugs, timeout), config or RunConfig(), era=run_era, checks=checks, fuzz=fuzz,
-               fuzz_examples=fuzz_examples, fuzz_seed=0, fuzz_targets=fuzz_targets, quiet=True)
+             timeout=2.0, config: RunConfig | None = None, run_era="auto", transport="stdio"):
+    from mcp_tester.transport.http import stop_all_servers
+    target = mock_http_target(era, bugs, timeout) if transport == "http" else mock_target(era, bugs, timeout)
+    try:
+        return run(target, config or RunConfig(), era=run_era, checks=checks, fuzz=fuzz,
+                   fuzz_examples=fuzz_examples, fuzz_seed=0, fuzz_targets=fuzz_targets, quiet=True)
+    finally:
+        stop_all_servers()
 
 
 def finding_ids(report) -> set[str]:

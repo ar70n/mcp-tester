@@ -4,8 +4,12 @@ This is what makes it safe to test third-party servers (whose tools call
 their company's API) without ever touching production: there is no route
 to the Internet, so every outbound call fails locally.
 
-* stdio: ``docker run -i --network none``: no network at all; one container
-  per connection (like one process per connection without Docker).
+* stdio: one container per run, ``--network none`` (no network at all),
+  started with ``sleep infinity``; every connection is a ``docker exec -i``
+  in it (0.1 s instead of the 4-8 s ``docker run`` takes on this machine's
+  disk). Each exec'd process carries ``MCPT_CONN=<id>`` in its environment
+  so that a process that does not exit on EOF is killed when its connection
+  closes (``docker exec`` does not kill it when the client goes away).
 * HTTP: a user-defined bridge network created with ``--internal`` (no
   gateway, no NAT: containers cannot reach the outside world, but the host
   can reach them on the bridge); one shared container, reached at its IP.
@@ -44,8 +48,11 @@ def _docker_prefix() -> list[str]:
     global _prefix
     if _prefix is None:
         try:
-            ok = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], capture_output=True,
-                                timeout=20).returncode == 0
+            # `docker info` exits 0 even when the daemon is unreachable; the
+            # server version is only printed when the socket is usable.
+            r = subprocess.run(["docker", "version", "--format", "{{.Server.Version}}"], capture_output=True,
+                               text=True, timeout=20)
+            ok = r.returncode == 0 and bool(r.stdout.strip())
         except (OSError, subprocess.TimeoutExpired):
             ok = False
         _prefix = ["docker"] if ok else ["sg", "docker", "-c"]
@@ -129,6 +136,43 @@ def run_args(cfg: StdioConfig, opts: DockerOptions, interactive: bool) -> list[s
     return args
 
 
+KILL_SCRIPT = ('for p in /proc/[0-9]*; do grep -qz "^MCPT_CONN=$0$" "$p/environ" 2>/dev/null && '
+               'kill -9 "${p#/proc/}" 2>/dev/null; done; true')
+
+
+class StdioHost:
+    """The long-lived container in which stdio servers are exec'd."""
+
+    def __init__(self, opts: DockerOptions):
+        self.opts = opts
+        self.name = f"mcpt-stdio-{RUN_ID}"
+        self.ok = False
+
+    def ensure(self) -> None:
+        if self.ok:
+            r = docker(["inspect", "-f", "{{.State.Running}}", self.name], timeout=20)
+            if r.stdout.strip() == "true":
+                return
+        docker_kill(self.name)
+        o = self.opts
+        holder = StdioConfig(command=["infinity"])
+        args = run_args(holder, DockerOptions(image=o.image, network="none", memory=o.memory, cpus=o.cpus,
+                                              pids=o.pids, read_only=o.read_only, tmpfs=o.tmpfs,
+                                              extra=["--entrypoint", "sleep", *o.extra], name=self.name),
+                        interactive=False)
+        args.insert(1, "-d")
+        r = docker(args, timeout=120)
+        if r.returncode != 0:
+            raise RuntimeError(f"cannot start the stdio container: {r.stderr.strip()}")
+        self.ok = True
+
+    def kill_conn(self, conn_id: str) -> None:
+        try:
+            docker(["exec", self.name, "sh", "-c", KILL_SCRIPT, conn_id], timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
 def dockerize(cfg: StdioConfig, opts: DockerOptions, http: bool = False) -> StdioConfig:
     """A StdioConfig that runs ``cfg``'s command inside a container. The
     docker client itself gets no resource wrappers: the container is
@@ -142,10 +186,17 @@ def dockerize(cfg: StdioConfig, opts: DockerOptions, http: bool = False) -> Stdi
         env.setdefault("PORT", "{port}")
         env.setdefault("HOST", "0.0.0.0")
         inner = StdioConfig(command=cfg.command, env=env)
-    else:
-        inner = cfg
-    argv = docker_argv(run_args(inner, opts, interactive=not http))
-    return StdioConfig(command=argv, cwd=None, env={}, nice=None, memory_max=None, inherit_env=False)
+        argv = docker_argv(run_args(inner, opts, interactive=False))
+        return StdioConfig(command=argv, cwd=None, env={}, nice=None, memory_max=None, inherit_env=False,
+                           display=f"[docker {opts.image}, internal network] {cfg.command_str()}")
+    host = StdioHost(opts)
+    exec_args = ["exec", "-i", "-e", "HOME=/tmp", "-e", "MCPT_CONN={mcpt_conn}"]
+    for k, v in cfg.env.items():
+        exec_args += ["-e", f"{k}={v}"]
+    exec_args += [host.name, *cfg.argv()]
+    return StdioConfig(command=docker_argv(exec_args), cwd=None, env={}, nice=None, memory_max=None,
+                       inherit_env=False, prestart=host.ensure, cleanup=host.kill_conn,
+                       display=f"[docker {opts.image}, --network none] {cfg.command_str()}")
 
 
 def container_ip(name: str, network: str = INTERNAL_NETWORK) -> str | None:

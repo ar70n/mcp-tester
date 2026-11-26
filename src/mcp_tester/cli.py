@@ -110,6 +110,10 @@ def cmd_run(a) -> int:
                      fuzz_examples=a.fuzz_examples, fuzz_seed=a.seed, fuzz_targets=a.fuzz_target, quiet=a.quiet)
     finally:
         stop_all_servers()
+        if a.docker:
+            from .transport.docker import cleanup_run
+            cleanup_run()
+    report.options["docker"] = a.docker
     jp, mp = write_report(report, a.out)
     c = report.counts()
     print(f"findings: crash={c['crash']} must={c['must']} should={c['should']} suspicious={c['suspicious']}")
@@ -149,6 +153,9 @@ def cmd_replay(a) -> int:
         out = replay(repro, target, wait_after=a.wait)
     finally:
         stop_all_servers()
+        if a.docker:
+            from .transport.docker import cleanup_run
+            cleanup_run()
     for r in out["received"]:
         print("<<", r if len(r) < 400 else r[:400] + f"... [{len(r)} chars]")
     print(f"# process: {out['process']}")

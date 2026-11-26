@@ -27,7 +27,9 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
+from typing import Callable
 
 from .base import Direction, ProcessStatus, Transcript, Transport, TransportClosed
 
@@ -57,11 +59,19 @@ class StdioConfig:
     nice: int | None = 10
     memory_max: str | None = "1G"  # systemd MemoryMax syntax; None disables
     inherit_env: bool = False  # True: pass the full environment (unsafe)
+    # Hooks (Docker): prestart() before each process; cleanup(conn_id) after a
+    # process that had to be killed. "{mcpt_conn}" in the argv is replaced by
+    # a fresh id per process.
+    prestart: Callable[[], None] | None = field(default=None, compare=False, repr=False)
+    cleanup: Callable[[str], None] | None = field(default=None, compare=False, repr=False)
+    display: str | None = None  # how to show the command in reports (default: the command itself)
 
     def argv(self) -> list[str]:
         return shlex.split(self.command) if isinstance(self.command, str) else list(self.command)
 
     def command_str(self) -> str:
+        if self.display:
+            return self.display
         return self.command if isinstance(self.command, str) else shlex.join(self.command)
 
     def wrapped_argv(self) -> list[str]:
@@ -118,8 +128,12 @@ class StdioTransport(Transport):
         else:
             env = {k: v for k, v in os.environ.items() if k in ENV_ALLOWLIST}
         env.update(self.config.env)
+        if self.config.prestart:
+            self.config.prestart()
+        self.conn_id = uuid.uuid4().hex[:12]
+        argv = [a.replace("{mcpt_conn}", self.conn_id) for a in self.config.wrapped_argv()]
         self._proc = subprocess.Popen(
-            self.config.wrapped_argv(),
+            argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -246,6 +260,8 @@ class StdioTransport(Transport):
             os.killpg(self._proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+        if self.config.cleanup and getattr(self, "conn_id", None):
+            self.config.cleanup(self.conn_id)
         for stream in (self._proc.stdout, self._proc.stderr):
             try:
                 if stream:

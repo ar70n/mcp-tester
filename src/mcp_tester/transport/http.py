@@ -475,9 +475,13 @@ class HttpTransport(Transport):
             if isinstance(params, dict) and isinstance(params.get("_meta"), dict):
                 v = params["_meta"].get(spec.META_PROTOCOL_VERSION)
                 version = v if isinstance(v, str) else None
+            if version is not None and not _SAFE_HEADER_VALUE.match(version):
+                version = None  # cannot travel in a header (no encoding is defined for it)
             version = version or self.protocol_version or spec.MODERN_VERSION
             h.append(("MCP-Protocol-Version", version))
-            if self.send_metadata_headers and method is not None and kind == "request":
+            if self.send_metadata_headers and method is not None and kind == "request" \
+                    and _SAFE_HEADER_VALUE.match(method):
+                # (a method that is not header-safe cannot be mirrored: the header is omitted)
                 h.append(("Mcp-Method", method))
                 name = None
                 if method in ("tools/call", "prompts/get") and isinstance(params, dict):
@@ -589,7 +593,9 @@ class HttpTransport(Transport):
                         ex.messages.append(stripped)  # kept for the checks, not a JSON-RPC answer
                     else:
                         self._deliver(ex, stripped)
-        except (OSError, http.client.HTTPException, ValueError) as e:
+        except ValueError as e:
+            ex.error = f"tester-side: could not send the request ({e})"
+        except (OSError, http.client.HTTPException) as e:
             if ex.cancelled:
                 ex.error = ex.error or "cancelled by the tester (stream closed)"
             else:

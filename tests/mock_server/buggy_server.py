@@ -764,6 +764,8 @@ class Handler(BaseHTTPRequestHandler):
                 val = nm if "http-base64-literal" in self.bugs else decode_header(nm)
                 if val != params[NAMED[method]]:
                     return self.mismatch(rid, f"Mcp-Name {nm!r} does not match the body")
+        if method == "tools/list" and "http-empty-200" in self.bugs:
+            return self.reply_empty(200)
         out = self.serve_modern_collect(msg)
         self.send_messages(out, rid, self.session_header())
 
@@ -886,7 +888,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve_http(era: str, bugs: set, port: int) -> None:
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    httpd = ThreadingHTTPServer((os.environ.get("HOST") or "127.0.0.1", port), Handler)
     httpd.daemon_threads = True
     httpd.fe = Frontend(era, bugs)  # type: ignore[attr-defined]
     print(f"buggy-mock listening on http://127.0.0.1:{httpd.server_address[1]}/mcp", file=sys.stderr, flush=True)
