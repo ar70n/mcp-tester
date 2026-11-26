@@ -328,8 +328,21 @@ def concurrent_requests(ctx: CheckContext) -> None:
         conn.client.wait_all(missing, max(conn.wait_timeout() * 6, 15.0))
         missing = [rid for rid in missing if not conn.client.responses_for(rid)]
     if missing:
+        observed = f"{30 - len(missing)} responses"
+        if conn.is_http:
+            # Say what happened to each lost exchange (no HTTP answer at all,
+            # an HTTP error, an empty 200...), so a drop can be told apart from
+            # a transport problem on our side.
+            notes = []
+            for rid in missing[:5]:
+                ex = conn.exchange(rid)
+                if ex is None:
+                    notes.append(f"{rid!r}: no HTTP exchange recorded")
+                else:
+                    notes.append(f"{rid!r}: HTTP {ex.status} error={ex.error!r} body={(ex.body_excerpt or '')[:80]!r}")
+            observed += "; " + "; ".join(notes)
         ctx.fail(f"{len(missing)} of 30 concurrent requests got no response (ids {missing[:5]}...).", conn=conn,
-                 expected="30 responses", observed=f"{30 - len(missing)} responses")
+                 expected="30 responses", observed=observed)
     for rid, kind in sent:
         rs = conn.client.responses_for(rid)
         if not rs:

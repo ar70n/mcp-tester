@@ -545,6 +545,11 @@ class SessionServer(Server):
             self.routes[json.dumps(rid)] = c
         return c
 
+    def release(self, rid, c: Collector) -> None:
+        with self.rlock:
+            if self.routes.get(json.dumps(rid)) is c:
+                del self.routes[json.dumps(rid)]
+
 
 class Frontend:
     def __init__(self, mode: str, bugs: set):
@@ -866,13 +871,16 @@ class Handler(BaseHTTPRequestHandler):
         if is_response:
             return self.reply_empty(202)
         if not has_id:
-            c = Collector()
-            srv.sink, old = c, srv.sink
+            # Whatever the server writes with "id": null while handling the
+            # notification answers this POST. (Swapping the session-wide sink
+            # instead raced with concurrent requests of the same session: their
+            # responses could land here and be lost.)
+            c = srv.collector(None)
             try:
                 srv.handle_message(msg)
+                out = c.gather(0.05)
             finally:
-                srv.sink = old
-            out = c.gather(0.05)
+                srv.release(None, c)
             if out or "http-notification-200" in self.bugs:
                 return self.reply(200, out[0] if out else {"jsonrpc": "2.0", "result": {}})
             return self.reply_empty(202)

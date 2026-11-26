@@ -5,6 +5,7 @@
     mcp-tester run --http-cmd "<command that starts an HTTP server>" [--port N] [options]
     mcp-tester replay <repro.json> [--stdio "<command>" | --http URL | --http-cmd CMD]
     mcp-tester list-checks [--markdown]
+    mcp-tester upstream --image IMG --cmd "<command>" --profile P --host api.vendor.com [options]
 """
 
 from __future__ import annotations
@@ -242,6 +243,32 @@ def cmd_summarize(a) -> int:
     return 0
 
 
+def cmd_upstream(a) -> int:
+    import secrets as _secrets
+    import shlex
+
+    from .transport.docker import cleanup_run
+    from .upstream.runner import UpstreamConfig, run_all
+
+    env = dict(a.env)
+    secret = None
+    if a.secret_env:
+        secret = a.secret_prefix + "MCPTCANARY" + _secrets.token_hex(12)
+        env[a.secret_env] = secret
+    tool_args = json.loads(Path(a.tool_args).read_text("utf-8")) if a.tool_args else {}
+    cfg = UpstreamConfig(image=a.image, command=shlex.split(a.cmd), profile=a.profile, env=env, secret=secret,
+                         hosts=list(a.host), base_url_env=dict(a.base_url_env), scenarios=a.scenario or None,
+                         tools=a.tool or None, exclude_tools=list(a.exclude_tool), tool_args=tool_args,
+                         hang_timeout=a.hang_timeout, memory=a.docker_memory, extra_docker=list(a.docker_arg))
+    try:
+        results = run_all(cfg, Path(a.out))
+    finally:
+        cleanup_run()
+    n = sum(len(c.problems) for r in results for c in r.calls) + sum(len(r.problems) for r in results)
+    print(f"violations: {n}\nreport: {Path(a.out) / 'upstream.md'}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="mcp-tester", description="Black-box conformance and fuzz testing for MCP "
                                  "servers (spec 2026-07-28, legacy 2025-11-25).")
@@ -279,6 +306,33 @@ def main(argv: list[str] | None = None) -> int:
     sm = sub.add_parser("summarize", help="Markdown table summarising several report.json files")
     sm.add_argument("reports", nargs="+")
     sm.set_defaults(func=cmd_summarize)
+
+    up = sub.add_parser("upstream", help="fault injection at the API boundary: a fake vendor API answers the "
+                        "server's outbound calls with malformed, huge, failing or stalled responses")
+    up.add_argument("--image", required=True, help="Docker image of the server under test")
+    up.add_argument("--cmd", required=True, help="stdio command inside the image")
+    up.add_argument("--profile", default="generic", help="fake API profile for plausible answers "
+                    "(tavily, exa, generic)")
+    up.add_argument("--host", action="append", default=[], metavar="NAME",
+                    help="vendor host name to impersonate (DNS alias + TLS certificate), repeatable")
+    up.add_argument("--base-url-env", action="append", type=_kv, default=[], metavar="VAR=URL",
+                    help="instead of (or besides) DNS: base-URL variable of the server, e.g. "
+                         "EXA_API_BASE_URL=http://api.exa.ai")
+    up.add_argument("--secret-env", metavar="VAR", help="variable that holds the API key: a random canary is "
+                    "put there and must never come back")
+    up.add_argument("--secret-prefix", default="", help="prefix for the canary (e.g. tvly-) so that it looks "
+                    "like a real key")
+    up.add_argument("--env", action="append", type=_kv, default=[], metavar="KEY=VALUE")
+    up.add_argument("--scenario", action="append", metavar="NAME", help="only these scenarios (repeatable)")
+    up.add_argument("--tool", action="append", metavar="NAME", help="only these tools (repeatable)")
+    up.add_argument("--exclude-tool", action="append", default=[], metavar="NAME")
+    up.add_argument("--tool-args", metavar="FILE", help='JSON {"tool": {"arg": value}} overriding minimal args')
+    up.add_argument("--hang-timeout", type=float, default=90.0, help="seconds before a call counts as hung "
+                    "(default 90)")
+    up.add_argument("--docker-memory", default="1g")
+    up.add_argument("--docker-arg", action="append", default=[])
+    up.add_argument("--out", default="mcp-tester-upstream")
+    up.set_defaults(func=cmd_upstream)
 
     lc = sub.add_parser("list-checks", help="list the registered checks")
     lc.add_argument("--markdown", action="store_true")

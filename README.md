@@ -98,11 +98,35 @@ For every generated case:
 4. **P4** afterwards, a well-formed liveness probe (`server/discover`, or
    `ping` in the legacy era) still gets a *result*.
 
+## Fault injection at the API boundary
+
+Many MCP servers are thin wrappers around a SaaS API, and their own code only
+runs when that API answers. `mcp-tester upstream` puts a fake, adversarial
+version of the API in front of the server, without touching the real one:
+
+```sh
+mcp-tester upstream --image my-server:latest --cmd "node build/index.js" \
+  --host api.vendor.com --secret-env VENDOR_API_KEY --profile generic
+```
+
+The server runs in a container on an `--internal` Docker network (no route to
+the Internet). `api.vendor.com` is a network alias of a second container
+running `upstream/fakeapi.py`, and the server trusts a throwaway CA through
+`NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE`, so the hard-coded HTTPS URL works
+unchanged (`--base-url-env VAR=URL` is enough when the server has a base-URL
+setting). For each of 32 scenarios (malformed or huge bodies, odd status
+codes, echoed requests, redirects, stalls...) every tool is called once and
+checked for: crash, hang, a JSON-RPC error where the spec expects a tool error
+(`isError: true`), stack traces, the API key (a random canary) coming back,
+failures reported as success, unbounded output, and the key being sent to
+another host after a redirect.
+
 ## Architecture
 
 ```
 src/mcp_tester/
-  transport/   raw message transport (stdio now; Streamable HTTP later, same interface)
+  upstream/    fake vendor API (fakeapi.py, stdlib only) and the fault-injection runner
+  transport/   raw message transport: stdio, Streamable HTTP, Docker isolation
   client/      raw JSON-RPC client with passive anomaly detection; MCP session (era-aware)
   checks/      registry of checks with spec metadata (id, section, level, severity)
   fuzz/        Hypothesis strategies, properties and the fuzz driver

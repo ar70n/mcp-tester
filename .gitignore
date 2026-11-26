@@ -8,3 +8,5 @@ reports/
 dist/
 .env
 .env.*
+logs/
+mcp-tester-upstream*/

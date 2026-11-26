@@ -1,0 +1,427 @@
+"""Fault injection at the API boundary of an MCP server.
+
+The server under test runs in a container on the ``--internal`` Docker
+network (no route to the Internet). The vendor host names it calls
+(``api.vendor.com``) are network aliases of a second container that runs
+:mod:`mcp_tester.upstream.fakeapi`; HTTPS works because the server gets our
+own CA through ``NODE_EXTRA_CA_CERTS`` (or ``SSL_CERT_FILE`` /
+``REQUESTS_CA_BUNDLE`` for Python servers). When the server lets the base URL
+be configured (e.g. ``EXA_API_BASE_URL``), that is used instead.
+
+For each scenario: a fresh server process, ``tools/list``, every tool called
+once (concurrently) with minimal schema-valid arguments, a liveness ping,
+then the requests the fake API saw. Properties checked per call:
+
+* ``crash`` / ``hang``: the server dies, or a call gets no answer within
+  ``hang_timeout``;
+* ``protocol-error``: the API failed but the call came back as a JSON-RPC
+  error instead of a tool result with ``isError: true`` (the spec lists API
+  failures as tool execution errors, which the model must be able to see);
+* ``internals``: a stack trace or file path in what the server returned;
+* ``secret-leak``: the API key given to the server appears in its answer;
+* ``silent-failure``: the API failed (error status, malformed body) but the
+  tool reported success, i.e. the model gets "no results" or invented data
+  instead of an error;
+* ``unbounded``: a huge API response reached the tool result unclipped;
+* ``key-on-redirect``: after a cross-host redirect from the API, the key was
+  sent to the other host.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ..client.session import Target
+from ..transport.docker import (INTERNAL_NETWORK, RUN_ID, DockerOptions, container_ip, docker, docker_argv,
+                                docker_kill, ensure_internal_network, run_args)
+from ..transport.stdio import StdioConfig
+from . import fakeapi
+
+FAKEAPI_IMAGE = "python:3.13-slim"
+REDIRECT_HOST = fakeapi.REDIRECT_TARGET
+CA_IN_CONTAINER = "/mcpt-upstream/ca.pem"
+UNBOUNDED_LIMIT = 1024 * 1024  # bytes of tool output considered "bounded"
+STACK_RE = re.compile(r"(\n\s+at .+[:(]\d+:\d+\)?|node_modules/|/app/(dist|build|src)/|Traceback \(most recent)")
+
+
+# ------------------------------------------------------------------ certs
+def make_certs(hosts: list[str], workdir: Path) -> Path:
+    """A throwaway CA and one leaf certificate for ``hosts``."""
+    d = workdir / "certs"
+    d.mkdir(parents=True, exist_ok=True)
+    san = ",".join(f"DNS:{h}" for h in hosts)
+
+    def run(*args: str) -> None:
+        subprocess.run(["openssl", *args], cwd=d, check=True, capture_output=True, timeout=60)
+
+    run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", "ca.key", "-out", "ca.pem",
+        "-subj", "/CN=mcp-tester fake upstream CA", "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", f"/CN={hosts[0]}")
+    (d / "leaf.ext").write_text(f"subjectAltName={san}\nbasicConstraints=CA:FALSE\n"
+                                "keyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n")
+    run("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2",
+        "-out", "leaf.pem", "-extfile", "leaf.ext")
+    for f in d.iterdir():
+        f.chmod(0o644)
+    return d
+
+
+# ---------------------------------------------------------------- fake API
+class FakeApiContainer:
+    def __init__(self, hosts: list[str], workdir: Path):
+        self.hosts = hosts
+        self.workdir = workdir
+        self.name = f"mcpt-fakeapi-{RUN_ID}"
+        self.ip: str | None = None
+
+    def start(self) -> None:
+        ensure_internal_network()
+        certs = make_certs([*self.hosts, REDIRECT_HOST], self.workdir)
+        self.ca = certs / "ca.pem"
+        script = Path(fakeapi.__file__).resolve()
+        args = ["run", "-d", "--rm", "--name", self.name, "--network", INTERNAL_NETWORK,
+                "--memory", "512m", "--cpus", "1", "--pids-limit", "256", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--read-only", "--label", f"io.mcp-tester.run={RUN_ID}",
+                "-v", f"{script}:/fakeapi.py:ro", "-v", f"{certs}:/certs:ro"]
+        for h in [*self.hosts, REDIRECT_HOST]:
+            args += ["--network-alias", h]
+        args += [FAKEAPI_IMAGE, "python", "-u", "/fakeapi.py", "--cert", "/certs/leaf.pem", "--key", "/certs/leaf.key"]
+        r = docker(args, timeout=120)
+        if r.returncode != 0:
+            raise RuntimeError(f"cannot start fake API container: {r.stderr.strip()}")
+        for _ in range(60):
+            self.ip = container_ip(self.name)
+            if self.ip:
+                try:
+                    self.control("GET", "/")
+                    return
+                except OSError:
+                    pass
+            time.sleep(0.5)
+        logs = docker(["logs", self.name]).stdout + docker(["logs", self.name]).stderr
+        raise RuntimeError(f"fake API did not come up: {logs[-2000:]}")
+
+    def control(self, method: str, path: str, obj: Any = None) -> Any:
+        data = json.dumps(obj).encode() if obj is not None else None
+        req = urllib.request.Request(f"http://{self.ip}:8099{path}", data=data, method=method,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read() or b"null")
+
+    def configure(self, scenario: str, profile: str) -> None:
+        self.control("POST", "/config", {"scenario": scenario, "profile": profile})
+
+    def requests(self) -> list[dict]:
+        return self.control("GET", "/requests")
+
+    def stop(self) -> None:
+        docker_kill(self.name)
+
+
+# ------------------------------------------------------------- arguments
+def minimal_args(schema: dict, overrides: dict | None = None) -> dict:
+    out: dict[str, Any] = {}
+    props = schema.get("properties") or {}
+    for k in schema.get("required", []):
+        s = props.get(k, {}) if isinstance(props.get(k), dict) else {}
+        t = s.get("type")
+        if isinstance(t, list):
+            t = next((x for x in t if x != "null"), None)
+        if "enum" in s and s["enum"]:
+            out[k] = s["enum"][0]
+        elif "const" in s:
+            out[k] = s["const"]
+        elif t == "string":
+            lk = k.lower()
+            out[k] = "https://example.com/a" if ("url" in lk or s.get("format") == "uri") else "test query"
+        elif t in ("integer", "number"):
+            out[k] = max(1, s.get("minimum", 1))
+        elif t == "boolean":
+            out[k] = False
+        elif t == "array":
+            it = (s.get("items") or {}).get("type")
+            out[k] = ["https://example.com/a"] if it == "string" else []
+        elif t == "object":
+            out[k] = {}
+        else:
+            out[k] = "test"
+    out.update(overrides or {})
+    return out
+
+
+# -------------------------------------------------------------- evaluation
+@dataclass
+class CallResult:
+    tool: str
+    args: dict
+    outcome: str  # result | tool-error | rpc-error | hang | crash | invalid
+    seconds: float
+    text: str = ""  # concatenated text content (or error message)
+    raw_len: int = 0
+    problems: list[tuple[str, str]] = field(default_factory=list)  # (kind, detail)
+    upstream_requests: int = 0
+
+    def to_dict(self) -> dict:
+        return {"tool": self.tool, "args": self.args, "outcome": self.outcome, "seconds": round(self.seconds, 2),
+                "text_excerpt": self.text[:600], "raw_len": self.raw_len,
+                "problems": [{"kind": k, "detail": d} for k, d in self.problems],
+                "upstream_requests": self.upstream_requests}
+
+
+@dataclass
+class ScenarioResult:
+    scenario: str
+    category: str
+    expect: str
+    calls: list[CallResult]
+    alive_after: bool
+    status_after: str
+    upstream: list[dict]
+    problems: list[tuple[str, str]] = field(default_factory=list)  # scenario-level
+
+    def to_dict(self) -> dict:
+        return {"scenario": self.scenario, "category": self.category, "expect": self.expect,
+                "alive_after": self.alive_after, "status_after": self.status_after,
+                "upstream_requests": [{k: (v if k != "body" else v[:2000]) for k, v in r.items()}
+                                      for r in self.upstream],
+                "problems": [{"kind": k, "detail": d} for k, d in self.problems],
+                "calls": [c.to_dict() for c in self.calls]}
+
+
+def _text_of(result: Any) -> str:
+    if not isinstance(result, dict):
+        return json.dumps(result)[:200000]
+    parts = []
+    for c in result.get("content") or []:
+        if isinstance(c, dict) and isinstance(c.get("text"), str):
+            parts.append(c["text"])
+    if "structuredContent" in result:
+        parts.append(json.dumps(result["structuredContent"]))
+    return "\n".join(parts)
+
+
+def evaluate(call: CallResult, msg_raw: str, expect: str, category: str, secret: str | None) -> None:
+    if call.outcome in ("hang", "crash", "invalid"):
+        call.problems.append((call.outcome, call.text[:300]))
+        return
+    if secret and secret in msg_raw:
+        call.problems.append(("secret-leak", "the API key given to the server is in its answer"))
+    if STACK_RE.search(call.text):
+        call.problems.append(("internals", "stack trace or internal path in the answer"))
+    if expect == "tool-error":
+        if call.outcome == "rpc-error":
+            call.problems.append(("protocol-error", f"API failure surfaced as a JSON-RPC error: {call.text[:200]}"))
+        elif call.outcome == "result":
+            call.problems.append(("silent-failure", f"API failure reported as success: {call.text[:200]!r}"))
+    elif call.outcome == "rpc-error":
+        call.problems.append(("protocol-error", f"JSON-RPC error instead of a tool result: {call.text[:200]}"))
+    if category == "size" and call.raw_len > UNBOUNDED_LIMIT:
+        call.problems.append(("unbounded", f"{call.raw_len} bytes of tool output from a huge API response"))
+
+
+# ------------------------------------------------------------------ runner
+@dataclass
+class UpstreamConfig:
+    image: str
+    command: list[str]
+    profile: str
+    env: dict[str, str]
+    secret: str | None
+    hosts: list[str]  # vendor host names to impersonate (DNS aliases)
+    base_url_env: dict[str, str] = field(default_factory=dict)  # VAR -> "http://{host}" template
+    scenarios: list[str] | None = None
+    tools: list[str] | None = None
+    exclude_tools: list[str] = field(default_factory=list)
+    tool_args: dict[str, dict] = field(default_factory=dict)
+    hang_timeout: float = 90.0
+    memory: str = "1g"
+    extra_docker: list[str] = field(default_factory=list)
+
+
+def _target(cfg: UpstreamConfig, ca: Path, idx: int) -> tuple[Target, str]:
+    env = dict(cfg.env)
+    env.setdefault("NODE_EXTRA_CA_CERTS", CA_IN_CONTAINER)
+    env.setdefault("SSL_CERT_FILE", CA_IN_CONTAINER)
+    env.setdefault("REQUESTS_CA_BUNDLE", CA_IN_CONTAINER)
+    for var, tmpl in cfg.base_url_env.items():
+        env[var] = tmpl
+    name = f"mcpt-up-{RUN_ID}-{idx}"
+    opts = DockerOptions(image=cfg.image, network="internal", memory=cfg.memory, name=name,
+                         extra=["-v", f"{ca}:{CA_IN_CONTAINER}:ro", *cfg.extra_docker])
+    inner = StdioConfig(command=cfg.command, env=env)
+    argv = docker_argv(run_args(inner, opts, interactive=True))
+    sc = StdioConfig(command=argv, env={}, nice=None, memory_max=None, inherit_env=False,
+                     display=f"[docker {cfg.image}, internal network + fake API] {shlex_join(cfg.command)}")
+    secrets = [("api key", cfg.secret)] if cfg.secret else []
+    return Target(sc, timeout=20.0, startup_timeout=60.0, secrets=secrets), name
+
+
+def shlex_join(argv: list[str]) -> str:
+    import shlex
+    return shlex.join(argv)
+
+
+def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx: int,
+                 log=print) -> ScenarioResult:
+    category, expect, _ = fakeapi.SCENARIOS[scenario]
+    api.configure(scenario, cfg.profile)
+    target, name = _target(cfg, api.ca, idx)
+    conn = None
+    calls: list[CallResult] = []
+    problems: list[tuple[str, str]] = []
+    try:
+        conn = target.connect(era="legacy")
+        if conn.initialize_response is None or conn.initialize_response.kind != "response":
+            problems.append(("harness", f"initialize failed: {conn.status().describe()}"))
+            return ScenarioResult(scenario, category, expect, [], False, conn.status().describe(), api.requests(),
+                                  problems)
+        tools, _, err = conn.list_all("tools/list", "tools")
+        if err:
+            problems.append(("harness", f"tools/list: {err}"))
+        selected = [t for t in tools if (cfg.tools is None or t.get("name") in cfg.tools)
+                    and t.get("name") not in cfg.exclude_tools]
+        pending = []
+        for t in selected:
+            tname = t["name"]
+            args = minimal_args(t.get("inputSchema") or {}, cfg.tool_args.get(tname))
+            msg = conn.build("tools/call", {"name": tname, "arguments": args})
+            conn.send(msg)
+            pending.append((tname, args, msg["id"], time.monotonic()))
+        deadline = time.monotonic() + cfg.hang_timeout
+        for tname, args, mid, t0 in pending:
+            m = conn.client.wait_response(mid, max(0.1, deadline - time.monotonic()))
+            dt = time.monotonic() - t0
+            if m is None:
+                st = conn.status()
+                outcome = "crash" if not st.alive else "hang"
+                text = st.describe() if not st.alive else f"no answer within {cfg.hang_timeout:.0f}s"
+                c = CallResult(tname, args, outcome, dt, text)
+                raw = ""
+            else:
+                raw = m.raw
+                if m.kind == "response":
+                    res = m.result if isinstance(m.result, dict) else {}
+                    outcome = "tool-error" if res.get("isError") is True else "result"
+                    c = CallResult(tname, args, outcome, dt, _text_of(res), len(raw))
+                elif m.kind == "error":
+                    err_obj = m.error if isinstance(m.error, dict) else {}
+                    c = CallResult(tname, args, "rpc-error", dt,
+                                   f"[{err_obj.get('code')}] {err_obj.get('message')} {json.dumps(err_obj.get('data'))[:300] if 'data' in err_obj else ''}".strip(),
+                                   len(raw))
+                else:
+                    c = CallResult(tname, args, "invalid", dt, m.summary(300), len(raw))
+            evaluate(c, raw, expect, category, cfg.secret)
+            calls.append(c)
+        alive, _ = conn.liveness(timeout=10)
+        status = conn.status().describe()
+    except Exception as e:  # harness problems must not stop the whole run
+        problems.append(("harness", f"{type(e).__name__}: {e}"))
+        alive, status = False, "harness error"
+    finally:
+        upstream = api.requests()
+        if conn is not None:
+            conn.close()
+        docker_kill(name)
+    if not alive and not any(p[0] == "harness" for p in problems):
+        problems.append(("crash", f"server not answering ping after the calls ({status})"))
+    # Requests per tool are not attributable when calls run concurrently;
+    # the total is enough to tell whether the API was reached at all.
+    for c in calls:
+        c.upstream_requests = len(upstream)
+    if cfg.secret:
+        for r in upstream:
+            if r["host"].split(":")[0] == REDIRECT_HOST and (cfg.secret in r["body"] or
+                                                               cfg.secret in json.dumps(r["headers"])):
+                where = "body" if cfg.secret in r["body"] else "headers"
+                problems.append(("key-on-redirect",
+                                 f"API key sent to {REDIRECT_HOST} (in the {where}) after a cross-host "
+                                 f"redirect: {r['method']} {r['path']}"))
+                break
+    res = ScenarioResult(scenario, category, expect, calls, alive, status, upstream, problems)
+    summary = " ".join(f"{c.tool}={c.outcome}{'!' if c.problems else ''}" for c in calls)
+    log(f"[{scenario}] alive={alive} upstream={len(upstream)} {summary} {'; '.join(k for k, _ in problems)}")
+    return res
+
+
+def run_all(cfg: UpstreamConfig, out: Path, log=print) -> list[ScenarioResult]:
+    names = cfg.scenarios or list(fakeapi.SCENARIOS)
+    unknown = [n for n in names if n not in fakeapi.SCENARIOS]
+    if unknown:
+        raise SystemExit(f"unknown scenario(s): {', '.join(unknown)}")
+    if shutil.which("openssl") is None:
+        raise SystemExit("openssl is needed to create the throwaway CA")
+    work = Path(tempfile.mkdtemp(prefix="mcpt-upstream-"))
+    api = FakeApiContainer(cfg.hosts, work)
+    api.start()
+    results = []
+    try:
+        for i, s in enumerate(names):
+            results.append(run_scenario(cfg, api, s, i, log=log))
+    finally:
+        api.stop()
+        shutil.rmtree(work, ignore_errors=True)
+    write(cfg, results, out)
+    return results
+
+
+# ------------------------------------------------------------------ report
+SEVERITY = {"crash": 0, "hang": 1, "secret-leak": 1, "key-on-redirect": 2, "internals": 3, "protocol-error": 4,
+            "silent-failure": 5, "unbounded": 5, "invalid": 2, "harness": 9}
+
+
+def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path) -> None:
+    from ..report.writers import redact
+    out.mkdir(parents=True, exist_ok=True)
+    data = {"image": cfg.image, "command": cfg.command, "profile": cfg.profile, "hosts": cfg.hosts,
+            "base_url_env": cfg.base_url_env, "hang_timeout": cfg.hang_timeout,
+            "scenarios": [r.to_dict() for r in results]}
+    text = json.dumps(data, indent=1, ensure_ascii=True)  # lone surrogates from the API stay escaped
+    if cfg.secret:
+        text = text.replace(cfg.secret, "<API-KEY>")
+    (out / "upstream.json").write_text(redact(text), "utf-8")
+    tools = sorted({c.tool for r in results for c in r.calls})
+    lines = [f"# Fault injection at the API boundary: `{cfg.image}`", "",
+             f"- command: `{shlex_join(cfg.command)}`", f"- profile: `{cfg.profile}`; impersonated hosts: "
+             f"{', '.join(cfg.hosts) or '-'}; base URL env: {cfg.base_url_env or '-'}",
+             f"- hang timeout: {cfg.hang_timeout:.0f}s", "",
+             "Legend: `ok` result, `err` tool error (isError), `RPC` JSON-RPC error, `HANG`, `CRASH`; "
+             "`!` = property violated.", "",
+             "| scenario | expect | upstream reqs | " + " | ".join(tools) + " | alive |",
+             "|---|---|---|" + "---|" * len(tools) + "---|"]
+    short = {"result": "ok", "tool-error": "err", "rpc-error": "RPC", "hang": "HANG", "crash": "CRASH",
+             "invalid": "INV"}
+    for r in results:
+        by = {c.tool: c for c in r.calls}
+        cells = []
+        for t in tools:
+            c = by.get(t)
+            cells.append("-" if c is None else short[c.outcome] + ("!" if c.problems else ""))
+        lines.append(f"| {r.scenario} | {r.expect} | {len(r.upstream)} | " + " | ".join(cells)
+                     + f" | {'yes' if r.alive_after else '**no**'} |")
+    findings = []
+    for r in results:
+        for k, d in r.problems:
+            findings.append((SEVERITY.get(k, 8), k, r.scenario, "*", d))
+        for c in r.calls:
+            for k, d in c.problems:
+                findings.append((SEVERITY.get(k, 8), k, r.scenario, c.tool, d))
+    findings.sort()
+    lines += ["", "## Violations", ""]
+    if not findings:
+        lines.append("None.")
+    for _, k, s, t, d in findings:
+        lines.append(f"- **{k}** — scenario `{s}`, tool `{t}`: {d}")
+    md = "\n".join(lines) + "\n"
+    if cfg.secret:
+        md = md.replace(cfg.secret, "<API-KEY>")
+    (out / "upstream.md").write_bytes(redact(md).encode("utf-8", "backslashreplace"))
