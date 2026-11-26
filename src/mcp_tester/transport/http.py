@@ -525,6 +525,7 @@ class HttpTransport(Transport):
                     hdrs.append(("MCP-Protocol-Version", self.protocol_version))
                 if self.config.origin:
                     hdrs.append(("Origin", self.config.origin))
+                hdrs.extend(self.config.extra_headers.items())
             low_drop = {d.lower() for d in drop} | {k.lower() for k in (headers or {})}
             hdrs = [(k, v) for k, v in hdrs if k.lower() not in low_drop]
             for k, v in (headers or {}).items():
@@ -560,7 +561,8 @@ class HttpTransport(Transport):
         conn_cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
         hc = conn_cls(u.hostname or "127.0.0.1", u.port, timeout=self.read_timeout)
         try:
-            hc.putrequest(ex.method, path, skip_accept_encoding=True)
+            custom_host = any(k.lower() == "host" for k, _ in ex.headers)
+            hc.putrequest(ex.method, path, skip_host=custom_host, skip_accept_encoding=True)
             has_len = any(k.lower() == "content-length" for k, _ in ex.headers)
             for k, v in ex.headers:
                 hc.putheader(k, v.encode("latin-1", "replace") if isinstance(v, str) else v)

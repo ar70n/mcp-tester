@@ -44,6 +44,9 @@ def _target_args(p: argparse.ArgumentParser, required: bool = True) -> None:
     p.add_argument("--port", type=int, help="port of the --http-cmd server (default: a free port)")
     p.add_argument("--path", default="/mcp", help="MCP endpoint path for --http-cmd (default /mcp)")
     p.add_argument("--origin", help="send this Origin header on every HTTP request (default: none)")
+    p.add_argument("--header", action="append", default=[], metavar="'NAME: VALUE'",
+                   help="extra HTTP header on every request (repeatable), e.g. 'Authorization: Bearer x' or "
+                        "'Host: localhost:3111'; credential-like values are treated as secrets")
     p.add_argument("--ready-timeout", type=float, default=60.0,
                    help="seconds to wait for the --http-cmd server to accept connections (default 60)")
     p.add_argument("--docker", metavar="IMAGE",
@@ -93,7 +96,18 @@ def _make_target(a):
     if a.stdio:
         return Target(cfg, timeout=a.timeout, startup_timeout=a.startup_timeout, secrets=secrets)
     url = a.http or f"http://127.0.0.1:{{port}}{a.path}"
-    http = HttpConfig(url=url, server=cfg, port=a.port, ready_timeout=a.ready_timeout, origin=a.origin)
+    extra = {}
+    for h in a.header:
+        name, sep, value = h.partition(":")
+        if not sep:
+            raise SystemExit(f"--header expects 'NAME: VALUE', got {h!r}")
+        extra[name.strip()] = value.strip()
+        if SECRET_NAME.search(name) and len(value.strip()) >= 6:
+            token = value.strip().split(" ", 1)[-1]  # 'Bearer xyz' -> 'xyz'
+            secrets.append((f"header {name.strip()}", token))
+            register_secret(f"header {name.strip()}", token)
+    http = HttpConfig(url=url, server=cfg, port=a.port, ready_timeout=a.ready_timeout, origin=a.origin,
+                      extra_headers=extra)
     if getattr(a, "docker", None) and cfg is not None:
         from .transport.docker import attach_http
         attach_http(http, cfg, a.port or 8080, a.path)
