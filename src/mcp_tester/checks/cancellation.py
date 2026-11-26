@@ -87,7 +87,8 @@ def cancel_in_flight(ctx: CheckContext) -> None:
     conn.send(msg)
     t_sent = time.monotonic()
     conn.client.collect(0.5)  # let the call start (progress notifications may arrive)
-    conn.client.notify("notifications/cancelled", {"requestId": msg["id"], "reason": "mcp-tester cancellation check"})
+    # stdio / legacy HTTP: notifications/cancelled; 2026-07-28 HTTP: close the response stream.
+    conn.cancel(msg["id"], "mcp-tester cancellation check")
     t_cancel = time.monotonic()
     n_cancel = len(conn.client.messages)
     # Is the server still responsive while (maybe) cancelling?

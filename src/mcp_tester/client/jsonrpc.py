@@ -195,19 +195,20 @@ class JsonRpcClient:
 
     def track_raw(self, data: bytes) -> None:
         """Register ``data`` as a pending request if it parses as one."""
-        if True:
-            try:
-                obj = json.loads(data)
-            except (ValueError, RecursionError):
-                # Too deep for our own parser (or broken on purpose): still
-                # try to read a leading id so that its answer is correlated.
-                m = _LEADING_ID.match(data[:200].decode("utf-8", "replace"))
-                obj = {"id": json.loads(m.group(1)), "method": m.group(2)} if m else None
-            if isinstance(obj, dict) and "id" in obj and "method" in obj:
-                key = id_key(obj["id"])
+        try:
+            obj = json.loads(data)
+        except (ValueError, RecursionError):
+            # Too deep for our own parser (or broken on purpose): still
+            # try to read a leading id so that its answer is correlated.
+            m = _LEADING_ID.match(data[:200].decode("utf-8", "replace"))
+            obj = {"id": json.loads(m.group(1)), "method": m.group(2)} if m else None
+        # A batch (not MCP, but sent on purpose by some checks): its members' ids were sent too.
+        for o in (obj if isinstance(obj, list) else [obj]):
+            if isinstance(o, dict) and "id" in o and "method" in o:
+                key = id_key(o["id"])
                 if key is not None and key != ("null", None):
-                    m = obj["method"] if isinstance(obj["method"], str) else None
-                    self.requests.setdefault(key, PendingRequest(obj["id"], m, time.monotonic()))
+                    m = o["method"] if isinstance(o["method"], str) else None
+                    self.requests.setdefault(key, PendingRequest(o["id"], m, time.monotonic()))
 
     def send(self, obj: Json, track: bool = True) -> None:
         """Send any JSON value. If it looks like a request (dict with an id),

@@ -113,3 +113,84 @@ LEGACY_PING = SpecRef("2025-11-25 basic/utilities/ping", spec.legacy_url("basic/
 LEGACY_FIRST = SpecRef("2025-11-25 basic/lifecycle#initialization", spec.legacy_url("basic/lifecycle#initialization"),
                        "MUST", "The initialization phase MUST be the first interaction between client and server.")
 SCHEMA_SHAPE = "official MCP JSON Schema ({version}), #/$defs/{definition}"
+
+# ------------------------------------------------------------ Streamable HTTP
+_H = "basic/transports/streamable-http"
+_HL = "basic/transports#streamable-http"
+HTTP_REQUEST_RESPONSE = SpecRef(
+    "2026-07-28 basic/transports/streamable-http#sending-messages", spec.url(_H + "#sending-messages"), "MUST",
+    "If the body is a JSON-RPC request, the server MUST return either Content-Type: application/json (a single JSON "
+    "object) or Content-Type: text/event-stream (an SSE response stream) [carrying the response to that request].")
+HTTP_NOTIFICATION_202 = SpecRef(
+    "2026-07-28 basic/transports/streamable-http#sending-messages", spec.url(_H + "#sending-messages"), "MUST",
+    "If the body is a JSON-RPC notification: if the server accepts it, the server MUST return HTTP status code "
+    "202 Accepted with no body; if it cannot accept it, it MUST return an HTTP error status code (e.g., 400).")
+HTTP_NO_SERVER_REQUESTS = SpecRef(
+    "2026-07-28 basic/transports/streamable-http#receiving-messages", spec.url(_H + "#receiving-messages"),
+    "MUST NOT", "The server MUST NOT send independent JSON-RPC requests on this stream.")
+HTTP_MESSAGES = SpecRef(
+    "2026-07-28 basic/index#messages", spec.url("basic/index#messages"), "MUST",
+    "All messages between MCP clients and servers MUST follow the JSON-RPC 2.0 specification [every JSON body and "
+    "every SSE data field carries one well-formed JSON-RPC message].")
+HTTP_SSE = SpecRef(
+    "SSE (WHATWG HTML §9.2) / 2026-07-28 streamable-http#receiving-messages",
+    "https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation", "-",
+    "An SSE stream is a sequence of events made of field lines and terminated by a blank line; clients drop an "
+    "unterminated last event.")
+HTTP_NO_5XX = SpecRef(
+    "Robustness (HTTP 5xx)", spec.url(_H + "#sending-messages"), "-",
+    "A 5xx answer reveals an unhandled server error for a client-controlled input; protocol errors are expected "
+    "as JSON-RPC errors (400/404 where the spec says so).")
+HTTP_VERSION_HEADER = SpecRef(
+    "2026-07-28 basic/transports/streamable-http#protocol-version-header", spec.url(_H + "#protocol-version-header"),
+    "MUST", "The header value MUST match the io.modelcontextprotocol/protocolVersion field carried in the request "
+    "body's _meta. If the values do not match, the server MUST reject the request with 400 Bad Request and a "
+    "HeaderMismatch JSON-RPC error.")
+HTTP_UNSUPPORTED_VERSION = SpecRef(
+    "2026-07-28 basic/transports/streamable-http#protocol-version-header", spec.url(_H + "#protocol-version-header"),
+    "MUST", "If the server does not implement the requested protocol version, it MUST respond with 400 Bad Request "
+    "and an UnsupportedProtocolVersionError listing its supported versions.")
+HTTP_METHOD_NOT_FOUND = SpecRef(
+    "2026-07-28 basic/transports/streamable-http#protocol-version-header", spec.url(_H + "#protocol-version-header"),
+    "MUST", "If the server does not implement the requested RPC method, it MUST respond with 404 Not Found and a "
+    "JSON-RPC error with code -32601 (Method not found).")
+HTTP_SERVER_VALIDATION = SpecRef(
+    "2026-07-28 basic/transports/streamable-http#server-validation", spec.url(_H + "#server-validation"), "MUST",
+    "Servers that process the request body MUST reject requests where the values specified in the headers do not "
+    "match the corresponding values in the request body [or a required standard header (MCP-Protocol-Version, "
+    "Mcp-Method, Mcp-Name) is missing] with HTTP 400 and JSON-RPC error -32020 (HeaderMismatch).")
+HTTP_BASE64 = SpecRef(
+    "2026-07-28 basic/transports/streamable-http#value-encoding", spec.url(_H + "#value-encoding"), "MUST",
+    "Servers MUST decode an encoded Mcp-Name or Mcp-Param-{Name} value before comparing it to the corresponding "
+    "request body value during Server Validation.")
+HTTP_ORIGIN = SpecRef(
+    "2026-07-28 basic/transports/streamable-http#security-and-endpoint", spec.url(_H + "#security-%26-endpoint"),
+    "MUST", "Servers MUST validate the Origin header on all incoming connections to prevent DNS rebinding attacks. "
+    "If the Origin header is present and invalid, servers MUST respond with HTTP 403 Forbidden.")
+HTTP_OLD_TRAFFIC = SpecRef(
+    "2026-07-28 basic/transports/streamable-http#earlier-streamable-http-revisions",
+    spec.url(_H + "#earlier-streamable-http-revisions"), "SHOULD",
+    "A server that supports only this revision SHOULD respond to HTTP GET or DELETE with 405 Method Not Allowed, "
+    "and ignore an Mcp-Session-Id header (do not mint or echo session IDs).")
+HTTP_LEGACY_GET = SpecRef(
+    "2025-11-25 basic/transports#listening-for-messages-from-the-server",
+    spec.legacy_url(_HL.replace("#streamable-http", "#listening-for-messages-from-the-server")), "MUST",
+    "The server MUST either return Content-Type: text/event-stream in response to this HTTP GET, or else return "
+    "HTTP 405 Method Not Allowed.")
+HTTP_LEGACY_SESSION = SpecRef(
+    "2025-11-25 basic/transports#session-management", spec.legacy_url("basic/transports#session-management"),
+    "MUST", "Servers that require a session ID SHOULD respond to requests without an MCP-Session-Id header (other "
+    "than initialization) with HTTP 400 Bad Request. The server MAY terminate the session at any time, after which "
+    "it MUST respond to requests containing that session ID with HTTP 404 Not Found.")
+HTTP_LEGACY_VERSION_HEADER = SpecRef(
+    "2025-11-25 basic/transports#protocol-version-header", spec.legacy_url("basic/transports#protocol-version-header"),
+    "MUST", "If the server receives a request with an invalid or unsupported MCP-Protocol-Version, it MUST respond "
+    "with 400 Bad Request.")
+HTTP_SINGLE_MESSAGE = SpecRef(
+    "2026-07-28 basic/transports/streamable-http#sending-messages", spec.url(_H + "#sending-messages"), "MUST",
+    "The body of the HTTP POST MUST be a single JSON-RPC request or notification [malformed bodies, batches and "
+    "responses are client errors: a 4xx with a JSON-RPC error, never a 5xx or a hang].")
+HTTP_CANCELLATION = SpecRef(
+    "2026-07-28 basic/transports/streamable-http#cancellation", spec.url(_H + "#cancellation"), "MUST",
+    "Closing the SSE response stream MUST be treated by the server as cancellation of that request. The server "
+    "SHOULD stop work on the cancelled request as soon as practical and MUST NOT send any further messages for it.")

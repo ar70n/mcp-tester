@@ -1,7 +1,9 @@
 """Command-line interface.
 
     mcp-tester run --stdio "<command>" [options]
-    mcp-tester replay <repro.json> [--stdio "<command>"]
+    mcp-tester run --http http://127.0.0.1:3000/mcp [options]
+    mcp-tester run --http-cmd "<command that starts an HTTP server>" [--port N] [options]
+    mcp-tester replay <repro.json> [--stdio "<command>" | --http URL | --http-cmd CMD]
     mcp-tester list-checks [--markdown]
 """
 
@@ -31,8 +33,24 @@ def _slow(s: str) -> tuple[str, dict]:
 
 
 def _target_args(p: argparse.ArgumentParser, required: bool = True) -> None:
-    p.add_argument("--stdio", required=required, metavar="CMD",
-                   help="command that starts the server (stdio transport)")
+    p.add_argument("--stdio", metavar="CMD", help="command that starts the server (stdio transport)")
+    p.add_argument("--http", metavar="URL",
+                   help="MCP endpoint of a running Streamable HTTP server (with --http-cmd: URL template, "
+                        "may contain {port}; default http://127.0.0.1:{port}/mcp)")
+    p.add_argument("--http-cmd", metavar="CMD",
+                   help="command that starts a Streamable HTTP server; the tester starts it, waits until the "
+                        "port accepts connections, restarts it if it dies, and stops it at the end. {port} in "
+                        "the command is replaced, and PORT is exported")
+    p.add_argument("--port", type=int, help="port of the --http-cmd server (default: a free port)")
+    p.add_argument("--path", default="/mcp", help="MCP endpoint path for --http-cmd (default /mcp)")
+    p.add_argument("--origin", help="send this Origin header on every HTTP request (default: none)")
+    p.add_argument("--ready-timeout", type=float, default=60.0,
+                   help="seconds to wait for the --http-cmd server to accept connections (default 60)")
+    p.add_argument("--docker", metavar="IMAGE",
+                   help="run the server command inside this Docker image, isolated: no network for stdio, an "
+                        "internal network without Internet access for HTTP, memory/CPU limits, read-only root")
+    p.add_argument("--docker-arg", action="append", default=[], metavar="ARG",
+                   help="extra argument for 'docker run' (repeatable), e.g. --docker-arg=--tmpfs=/data")
     p.add_argument("--cwd", help="working directory for the server")
     p.add_argument("--env", action="append", type=_kv, default=[], metavar="KEY=VALUE",
                    help="environment variable for the server (repeatable)")
@@ -49,12 +67,33 @@ def _target_args(p: argparse.ArgumentParser, required: bool = True) -> None:
 
 def _make_target(a):
     from .client.session import Target
+    from .transport.http import HttpConfig
     from .transport.stdio import StdioConfig
 
-    cfg = StdioConfig(command=a.stdio, cwd=a.cwd, env=dict(a.env), nice=a.nice,
-                      memory_max=None if str(a.memory_max).lower() == "none" else a.memory_max,
-                      inherit_env=a.inherit_env)
-    return Target(cfg, timeout=a.timeout, startup_timeout=a.startup_timeout)
+    given = [x for x in ("stdio", "http_cmd") if getattr(a, x, None)]
+    if len(given) > 1:
+        raise SystemExit("use only one of --stdio / --http-cmd")
+    if not given and not getattr(a, "http", None):
+        raise SystemExit("one of --stdio CMD, --http URL or --http-cmd CMD is required")
+    memory_max = None if str(a.memory_max).lower() == "none" else a.memory_max
+    command = a.stdio or a.http_cmd
+    cfg = None
+    if command:
+        cfg = StdioConfig(command=command, cwd=a.cwd, env=dict(a.env), nice=a.nice, memory_max=memory_max,
+                          inherit_env=a.inherit_env)
+    if getattr(a, "docker", None) and cfg is not None:
+        from .transport.docker import DockerOptions, dockerize
+        opts = DockerOptions(image=a.docker, network="none" if a.stdio else "internal", memory=memory_max or "1g",
+                             extra=list(a.docker_arg))
+        cfg = dockerize(cfg, opts, http=not a.stdio)
+    if a.stdio:
+        return Target(cfg, timeout=a.timeout, startup_timeout=a.startup_timeout)
+    url = a.http or f"http://127.0.0.1:{{port}}{a.path}"
+    http = HttpConfig(url=url, server=cfg, port=a.port, ready_timeout=a.ready_timeout, origin=a.origin)
+    if getattr(a, "docker", None) and cfg is not None:
+        from .transport.docker import attach_http
+        attach_http(http, cfg, a.port or 8080, a.path)
+    return Target(None, timeout=a.timeout, startup_timeout=a.startup_timeout, http=http)
 
 
 def cmd_run(a) -> int:
@@ -62,10 +101,15 @@ def cmd_run(a) -> int:
     from .report.writers import write_report
     from .runner import exit_code, run
 
+    from .transport.http import stop_all_servers
+
     target = _make_target(a)
     config = RunConfig(exclude_tools=a.exclude_tool, slow_tool=a.slow_tool, large_message_mb=a.large_message_mb)
-    report = run(target, config, era=a.era, checks=a.checks, skip=a.skip, fuzz=not a.no_fuzz,
-                 fuzz_examples=a.fuzz_examples, fuzz_seed=a.seed, fuzz_targets=a.fuzz_target, quiet=a.quiet)
+    try:
+        report = run(target, config, era=a.era, checks=a.checks, skip=a.skip, fuzz=not a.no_fuzz,
+                     fuzz_examples=a.fuzz_examples, fuzz_seed=a.seed, fuzz_targets=a.fuzz_target, quiet=a.quiet)
+    finally:
+        stop_all_servers()
     jp, mp = write_report(report, a.out)
     c = report.counts()
     print(f"findings: crash={c['crash']} must={c['must']} should={c['should']} suspicious={c['suspicious']}")
@@ -79,11 +123,18 @@ def cmd_replay(a) -> int:
     path = Path(a.file)
     data = json.loads(path.read_text("utf-8"))
     repro = reproducer_from_dict(data)
-    if not a.stdio:
-        a.stdio = repro.command
+    if not (a.stdio or a.http or a.http_cmd):
+        if repro.transport == "http":
+            if repro.command:
+                a.http_cmd = repro.command
+            else:
+                a.http = repro.url
+        else:
+            a.stdio = repro.command
         if a.cwd is None:
             a.cwd = repro.cwd
         a.env = list((repro.env or {}).items()) + list(a.env)
+    from .transport.http import stop_all_servers
     target = _make_target(a)
     finding = data.get("finding") or {}
     if finding:
@@ -94,7 +145,10 @@ def cmd_replay(a) -> int:
     for m in repro.sent:
         t = m.text if m.text is not None else f"<{len(m.to_bytes())} raw bytes>"
         print(">>", t if len(t) < 400 else t[:400] + f"... [{len(t)} chars]")
-    out = replay(repro, target, wait_after=a.wait)
+    try:
+        out = replay(repro, target, wait_after=a.wait)
+    finally:
+        stop_all_servers()
     for r in out["received"]:
         print("<<", r if len(r) < 400 else r[:400] + f"... [{len(r)} chars]")
     print(f"# process: {out['process']}")

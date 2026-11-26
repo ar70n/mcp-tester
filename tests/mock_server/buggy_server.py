@@ -6,6 +6,7 @@ against it must produce no findings (no false positives). Each bug flag
 injects one known defect that mcp-tester must detect (no false negatives).
 
     python buggy_server.py [--era modern|legacy|dual] [--bugs bug1,bug2,...]
+    python buggy_server.py --transport http --port N [--era ...] [--bugs ...]
 
 Only the standard library is used, so the server is independent of any MCP
 SDK. It is intentionally simple and readable rather than fast.
@@ -60,7 +61,30 @@ BUGS = {
     "head-of-line": "'sleep' blocks the whole server while it runs",
     "legacy-echo-version": "initialize echoes back unsupported protocol versions",
     "crash-before-initialized": "exits on a request between the initialize response and notifications/initialized",
+    # Streamable HTTP only (--transport http)
+    "http-no-origin-check": "accepts requests from any Origin",
+    "http-no-header-validation": "never checks MCP-Protocol-Version / Mcp-Method / Mcp-Name against the body",
+    "http-mismatch-200": "rejects header mismatches with -32020 but HTTP 200",
+    "http-base64-literal": "compares Mcp-Name with the body without decoding the Base64 sentinel",
+    "http-version-header-optional": "serves 2026-07-28 requests that lack MCP-Protocol-Version",
+    "http-unsupported-version-200": "answers -32022 with HTTP 200",
+    "http-method-not-found-200": "answers -32601 with HTTP 200",
+    "http-notification-200": "answers notifications with 200 and a JSON body",
+    "http-500-on-bad-json": "invalid JSON bodies make it answer 500 with a traceback",
+    "http-batch": "processes JSON-RPC batches",
+    "http-wrong-content-type": "sends JSON responses as text/plain",
+    "http-sse-malformed": "answers every request as SSE and omits the blank line that ends an event",
+    "http-empty-200": "answers tools/list with HTTP 200 and an empty body",
+    "http-sse-when-json-only": "answers with SSE even when the client accepts only application/json",
+    "http-get-200": "modern-only: answers GET with 200 application/json",
+    "http-session-mint-modern": "modern-only: mints an Mcp-Session-Id",
+    "http-crash-on-huge-body": "exits on bodies larger than 8 MiB",
+    "http-legacy-unknown-session-200": "legacy: serves requests carrying an unknown Mcp-Session-Id",
+    "http-legacy-no-delete": "legacy: DELETE answers 200 but the session keeps working",
+    "http-legacy-version-ignored": "legacy: ignores an unsupported MCP-Protocol-Version header",
+    "http-legacy-get-404": "legacy: answers GET with 404",
 }
+STDIO_ONLY_BUGS = {"stdout-pollution", "split-read", "no-exit-on-eof"}
 
 TOOLS = [
     {"name": "echo", "description": "Echo a message.",
@@ -116,7 +140,12 @@ class Server:
         self.last_id = None
 
     # ---------------------------------------------------------------- output
+    sink = None  # HTTP: callable receiving every outbound message of this instance
+
     def write(self, obj) -> None:
+        if self.sink is not None:
+            self.sink(obj)
+            return
         line = json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
         with self.out_lock:
             sys.stdout.write(line + "\n")
@@ -439,16 +468,445 @@ def validate(schema: dict, args: dict) -> str | None:
     return None
 
 
+# ------------------------------------------------------------ Streamable HTTP
+# 2026-07-28 requests are stateless: each one is served by a fresh modern
+# Server instance. 2025-era traffic (dual/legacy modes) uses Mcp-Session-Id
+# sessions, one legacy Server instance per session.
+
+import queue
+import re
+import traceback
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PV = "io.modelcontextprotocol/protocolVersion"
+LOCAL_ORIGIN = re.compile(r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$")
+MAX_BODY = 8 * 1024 * 1024
+NAMED = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+
+
+def decode_header(v: str) -> str:
+    if v.startswith("=?base64?") and v.endswith("?="):
+        try:
+            return base64.b64decode(v[9:-2], validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return "\x00invalid-base64"
+    return v
+
+
+def err(rid, code, message, data=None) -> dict:
+    e = {"code": code, "message": message}
+    if data is not None:
+        e["data"] = data
+    return {"jsonrpc": "2.0", "id": rid, "error": e}
+
+
+class Collector:
+    """Sink for one Server instance: every message it writes."""
+
+    def __init__(self):
+        self.q: queue.Queue = queue.Queue()
+
+    def __call__(self, obj) -> None:
+        self.q.put(obj)
+
+    def gather(self, first_wait: float) -> list:
+        out = []
+        try:
+            out.append(self.q.get(timeout=first_wait))
+        except queue.Empty:
+            return out
+        while True:
+            try:
+                out.append(self.q.get(timeout=0.05))
+            except queue.Empty:
+                return out
+
+
+class SessionServer(Server):
+    """A legacy session: messages are routed to the HTTP request whose id they carry."""
+
+    def __init__(self, bugs):
+        super().__init__("legacy", bugs)
+        self.routes: dict = {}
+        self.rlock = threading.Lock()
+        self.sink = self.route
+
+    def route(self, obj) -> None:
+        key = json.dumps(obj.get("id")) if isinstance(obj, dict) else None
+        with self.rlock:
+            c = self.routes.get(key)
+        if c is not None:
+            c(obj)
+
+    def collector(self, rid) -> Collector:
+        c = Collector()
+        with self.rlock:
+            self.routes[json.dumps(rid)] = c
+        return c
+
+
+class Frontend:
+    def __init__(self, mode: str, bugs: set):
+        self.mode, self.bugs = mode, bugs
+        self.sessions: dict[str, SessionServer] = {}
+        self.lock = threading.Lock()
+        self.hol = threading.Lock()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "buggy-mock-http/0.1"
+
+    def log_message(self, fmt, *args):  # quiet
+        pass
+
+    @property
+    def fe(self) -> Frontend:
+        return self.server.fe  # type: ignore[attr-defined]
+
+    @property
+    def bugs(self) -> set:
+        return self.fe.bugs
+
+    # ------------------------------------------------------------ replies
+    def reply(self, status: int, obj, extra_headers: dict | None = None, sse: bool = False) -> None:
+        if sse or "http-sse-malformed" in self.bugs:
+            return self.reply_sse(status, [obj] if not isinstance(obj, list) else obj, extra_headers)
+        body = json.dumps(obj, ensure_ascii=True, separators=(",", ":")).encode()
+        ctype = "text/plain" if "http-wrong-content-type" in self.bugs else "application/json"
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def reply_sse(self, status: int, messages: list, extra_headers: dict | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        for i, m in enumerate(messages):
+            end = "\n" if ("http-sse-malformed" in self.bugs and i == len(messages) - 1) else "\n\n"
+            self.wfile.write(f"event: message\ndata: {json.dumps(m, separators=(',', ':'))}{end}".encode())
+        self.wfile.flush()
+
+    def reply_empty(self, status: int, extra_headers: dict | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+
+    def origin_ok(self) -> bool:
+        o = self.headers.get("Origin")
+        return o is None or bool(LOCAL_ORIGIN.match(o)) or "http-no-origin-check" in self.bugs
+
+    def session_header(self) -> dict:
+        return {"Mcp-Session-Id": "minted-" + uuid.uuid4().hex} if "http-session-mint-modern" in self.bugs else {}
+
+    # ------------------------------------------------------------ GET / DELETE
+    def do_GET(self):
+        if not self.origin_ok():
+            return self.reply(403, err(None, -32600, "Forbidden: invalid Origin"))
+        if self.fe.mode == "modern":
+            if "http-get-200" in self.bugs:
+                return self.reply(200, {"jsonrpc": "2.0", "result": {}})
+            return self.reply_empty(405, {"Allow": "POST"})
+        if "http-legacy-get-404" in self.bugs:
+            return self.reply_empty(404)
+        sid = self.headers.get("Mcp-Session-Id")
+        if sid is None:
+            return self.reply(400, err(None, -32000, "Bad Request: missing Mcp-Session-Id"))
+        if sid not in self.fe.sessions:
+            return self.reply(404, err(None, -32001, "Session not found"))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        try:
+            for _ in range(30):
+                self.wfile.write(b": keep-alive\n\n")
+                self.wfile.flush()
+                time.sleep(1)
+        except OSError:
+            pass
+
+    def do_DELETE(self):
+        if not self.origin_ok():
+            return self.reply(403, err(None, -32600, "Forbidden: invalid Origin"))
+        if self.fe.mode == "modern":
+            return self.reply_empty(405, {"Allow": "POST"})
+        sid = self.headers.get("Mcp-Session-Id")
+        if sid is None:
+            return self.reply(400, err(None, -32000, "Bad Request: missing Mcp-Session-Id"))
+        with self.fe.lock:
+            if sid not in self.fe.sessions:
+                return self.reply(404, err(None, -32001, "Session not found"))
+            if "http-legacy-no-delete" not in self.bugs:
+                del self.fe.sessions[sid]
+        return self.reply_empty(200)
+
+    # ------------------------------------------------------------ POST
+    def do_POST(self):
+        if not self.origin_ok():
+            return self.reply(403, err(None, -32600, "Forbidden: invalid Origin"))
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            if "http-crash-on-huge-body" in self.bugs:
+                os._exit(7)
+            left = length
+            while left > 0:  # discard, so that the client can read our answer
+                chunk = self.rfile.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                left -= len(chunk)
+            self.close_connection = True
+            return self.reply(413, err(None, -32600, "Request body too large"))
+        body = self.rfile.read(length)
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return self.reply(415, err(None, -32600, "Unsupported Media Type: use application/json"))
+        accept = self.headers.get("Accept") or ""
+        self.wants_json = "application/json" in accept or "*/*" in accept
+        self.wants_sse = "text/event-stream" in accept
+        if not (self.wants_json or self.wants_sse):
+            return self.reply(406, err(None, -32600, "Not Acceptable: accept application/json or text/event-stream"))
+        try:
+            msg = json.loads(body.decode("utf-8"))
+        except RecursionError:
+            if "crash-on-deep-nesting" in self.bugs:
+                os._exit(3)
+            return self.reply(400, err(None, -32700, "Parse error: nesting too deep"))
+        except (UnicodeDecodeError, ValueError):
+            if "http-500-on-bad-json" in self.bugs:
+                tb = traceback.format_exc().encode()
+                self.send_response(500)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(tb)))
+                self.end_headers()
+                self.wfile.write(tb)
+                return
+            return self.reply(400, err(None, -32700, "Parse error"))
+        if "crash-on-surrogate" in self.bugs and has_lone_surrogate(msg):
+            os._exit(4)
+        if isinstance(msg, list):
+            if "http-batch" in self.bugs and msg:
+                out = [self.serve_modern_collect(m) for m in msg if isinstance(m, dict)]
+                return self.reply(200, [x for o in out for x in o])
+            return self.reply(400, err(None, -32600, "Invalid Request: batches are not supported"))
+        if not isinstance(msg, dict):
+            return self.reply(400, err(None, -32600, "Invalid Request"))
+        has_id = "id" in msg
+        rid = msg.get("id")
+        if has_id and not valid_id(rid):
+            return self.reply(400, err(None, -32600, "Invalid Request: id must be a string or an integer"))
+        method = msg.get("method")
+        is_response = ("result" in msg or "error" in msg) and "method" not in msg
+        if msg.get("jsonrpc") != "2.0" or (not isinstance(method, str) and not is_response):
+            return self.reply(400, err(rid if has_id else None, -32600, "Invalid Request"))
+        if set(msg) - {"jsonrpc", "id", "method", "params"} and "drop-extra-fields" in self.bugs:
+            return self.reply_empty(200)  # "drops" the request: no JSON-RPC response at all
+        sid = self.headers.get("Mcp-Session-Id")
+        try:
+            if "head-of-line" in self.bugs:
+                with self.fe.hol:
+                    return self.route(msg, sid, method, has_id, rid, is_response)
+            return self.route(msg, sid, method, has_id, rid, is_response)
+        except BrokenPipeError:
+            return
+
+    def route(self, msg, sid, method, has_id, rid, is_response):
+        mode = self.fe.mode
+        if mode != "modern" and (sid is not None or method == "initialize" or mode == "legacy"):
+            return self.serve_legacy(msg, sid, method, has_id, rid, is_response)
+        return self.serve_modern(msg, method, has_id, rid, is_response)
+
+    # ------------------------------------------------------------ modern
+    def mismatch(self, rid, text: str):
+        status = 200 if "http-mismatch-200" in self.bugs else 400
+        return self.reply(status, err(rid, -32020, f"Header mismatch: {text}"))
+
+    def serve_modern(self, msg, method, has_id, rid, is_response):
+        if is_response:
+            return self.reply(400, err(None, -32600, "Clients must not send JSON-RPC responses"))
+        params = msg.get("params")
+        if not has_id:
+            c = Collector()
+            srv = Server("modern", self.bugs)
+            srv.pinned = "modern"
+            srv.sink = c
+            srv.handle_message(msg)
+            out = c.gather(0.05)
+            if out or "http-notification-200" in self.bugs:
+                return self.reply(200, out[0] if out else {"jsonrpc": "2.0", "result": {}})
+            return self.reply_empty(202, self.session_header())
+        validate = "http-no-header-validation" not in self.bugs
+        hv = self.headers.get("MCP-Protocol-Version")
+        meta = params.get("_meta") if isinstance(params, dict) else None
+        body_v = meta.get(PV) if isinstance(meta, dict) else None
+        if validate:
+            if hv is None:
+                if "http-version-header-optional" not in self.bugs:
+                    return self.mismatch(rid, "the MCP-Protocol-Version header is required")
+            elif isinstance(body_v, str) and hv != body_v:
+                return self.mismatch(rid, f"MCP-Protocol-Version {hv!r} does not match _meta {body_v!r}")
+            mm = self.headers.get("Mcp-Method")
+            if mm != method:
+                return self.mismatch(rid, f"Mcp-Method {mm!r} does not match the body method {method!r}")
+            if method in NAMED and isinstance(params, dict) and isinstance(params.get(NAMED[method]), str):
+                nm = self.headers.get("Mcp-Name")
+                if nm is None:
+                    return self.mismatch(rid, "the Mcp-Name header is required")
+                val = nm if "http-base64-literal" in self.bugs else decode_header(nm)
+                if val != params[NAMED[method]]:
+                    return self.mismatch(rid, f"Mcp-Name {nm!r} does not match the body")
+        out = self.serve_modern_collect(msg)
+        self.send_messages(out, rid, self.session_header())
+
+    def serve_modern_collect(self, msg) -> list:
+        c = Collector()
+        srv = Server("modern", self.bugs)
+        srv.pinned = "modern"
+        srv.sink = c
+        try:
+            srv.handle_message(msg)
+        except Exception:
+            os._exit(1)  # an unhandled error is a crash, as on stdio
+        slow = msg.get("method") == "tools/call" and isinstance(msg.get("params"), dict) \
+            and msg["params"].get("name") == "sleep"
+        if slow:
+            self.stream_slow(c, srv, msg.get("id"))
+            return []
+        return c.gather(0.3)
+
+    def stream_slow(self, c: Collector, srv: Server, rid) -> None:
+        """SSE for a slow tool: keep-alive comments until the result; a
+        closed stream cancels the call (2026-07-28 cancellation)."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.streamed = True
+        end = time.monotonic() + 40
+        while time.monotonic() < end:
+            try:
+                m = c.q.get(timeout=0.3)
+            except queue.Empty:
+                try:
+                    self.wfile.write(b": working\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    srv.cancelled.add(json.dumps(rid))
+                    return
+                continue
+            try:
+                self.wfile.write(f"event: message\ndata: {json.dumps(m, separators=(',', ':'))}\n\n".encode())
+                self.wfile.flush()
+            except OSError:
+                return
+            if isinstance(m, dict) and m.get("id") == rid:
+                return
+
+    def status_for(self, m) -> int:
+        e = m.get("error") if isinstance(m, dict) else None
+        if not isinstance(e, dict):
+            return 200
+        code = e.get("code")
+        if code == -32601:
+            return 200 if "http-method-not-found-200" in self.bugs else 404
+        if code == -32022 and "http-unsupported-version-200" in self.bugs:
+            return 200
+        return 400
+
+    def send_messages(self, out: list, rid, extra=None) -> None:
+        if getattr(self, "streamed", False):
+            return
+        if not out:
+            return self.reply_empty(200, extra)  # nothing to say: the request is "dropped"
+        mine = [m for m in out if isinstance(m, dict) and m.get("id") == rid]
+        status = self.status_for(mine[0] if mine else out[0])
+        sse = len(out) > 1 or not self.wants_json or "http-sse-when-json-only" in self.bugs
+        if sse:
+            return self.reply_sse(status, out, extra)
+        return self.reply(status, out[0], extra)
+
+    # ------------------------------------------------------------ legacy
+    def serve_legacy(self, msg, sid, method, has_id, rid, is_response):
+        fe = self.fe
+        if method == "initialize" and sid is None:
+            srv = SessionServer(self.bugs)
+            c = srv.collector(rid)
+            srv.handle_message(msg)
+            out = c.gather(0.3)
+            ok = any(isinstance(m, dict) and "result" in m for m in out)
+            extra = {}
+            if ok:
+                new = uuid.uuid4().hex
+                with fe.lock:
+                    fe.sessions[new] = srv
+                extra["Mcp-Session-Id"] = new
+            return self.send_messages(out, rid, extra)
+        if sid is None:
+            return self.reply(400, err(rid if has_id else None, -32000, "Bad Request: missing Mcp-Session-Id"))
+        with fe.lock:
+            srv = fe.sessions.get(sid)
+            if srv is None and "http-legacy-unknown-session-200" in self.bugs:
+                srv = fe.sessions[sid] = SessionServer(self.bugs)
+                srv.initialized = True
+        if srv is None:
+            return self.reply(404, err(rid if has_id else None, -32001, "Session not found"))
+        hv = self.headers.get("MCP-Protocol-Version")
+        if hv is not None and hv not in LEGACY_SUPPORTED and "http-legacy-version-ignored" not in self.bugs:
+            return self.reply(400, err(rid if has_id else None, -32600, f"Unsupported MCP-Protocol-Version: {hv}"))
+        if is_response:
+            return self.reply_empty(202)
+        if not has_id:
+            c = Collector()
+            srv.sink, old = c, srv.sink
+            try:
+                srv.handle_message(msg)
+            finally:
+                srv.sink = old
+            out = c.gather(0.05)
+            if out or "http-notification-200" in self.bugs:
+                return self.reply(200, out[0] if out else {"jsonrpc": "2.0", "result": {}})
+            return self.reply_empty(202)
+        c = srv.collector(rid)
+        try:
+            srv.handle_message(msg)
+        except Exception:
+            os._exit(1)
+        slow = method == "tools/call" and isinstance(msg.get("params"), dict) and msg["params"].get("name") == "sleep"
+        if slow:
+            return self.stream_slow(c, srv, rid)
+        self.send_messages(c.gather(0.3), rid)
+
+
+def serve_http(era: str, bugs: set, port: int) -> None:
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    httpd.daemon_threads = True
+    httpd.fe = Frontend(era, bugs)  # type: ignore[attr-defined]
+    print(f"buggy-mock listening on http://127.0.0.1:{httpd.server_address[1]}/mcp", file=sys.stderr, flush=True)
+    httpd.serve_forever()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--era", choices=["modern", "legacy", "dual"], default="modern")
     ap.add_argument("--bugs", default="", help="comma-separated: " + ", ".join(BUGS))
+    ap.add_argument("--transport", choices=["stdio", "http"], default="stdio")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT") or 0))
     a = ap.parse_args()
     bugs = {b for b in a.bugs.split(",") if b}
     unknown = bugs - set(BUGS)
     if unknown:
         sys.exit(f"unknown bugs: {unknown}")
     sys.setrecursionlimit(2000)
+    if a.transport == "http":
+        return serve_http(a.era, bugs, a.port)
     server = Server(a.era, bugs)
     if "stdout-pollution" in bugs:
         print("buggy-mock server started!", flush=True)

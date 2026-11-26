@@ -23,6 +23,7 @@ from typing import Any
 
 from .. import spec
 from ..transport.base import Transport
+from ..transport.http import HttpConfig, HttpTransport
 from ..transport.stdio import StdioConfig, StdioTransport
 from .jsonrpc import JsonRpcClient, Message
 
@@ -31,17 +32,31 @@ CLIENT_INFO = {"name": "mcp-tester", "version": "0.1.0"}
 
 @dataclass
 class Target:
-    """How to start the server under test, plus timing policy."""
+    """How to reach (and maybe start) the server under test, plus timing
+    policy. Exactly one of ``stdio`` / ``http`` is set."""
 
-    stdio: StdioConfig
+    stdio: StdioConfig | None = None
     timeout: float = 10.0  # per request
     startup_timeout: float = 30.0  # extra patience until the first byte arrives
     quiet_period: float = 0.5  # how long to listen for unexpected extra messages
+    http: HttpConfig | None = None
+
+    @property
+    def kind(self) -> str:
+        return "http" if self.http is not None else "stdio"
 
     def describe(self) -> str:
+        if self.http is not None:
+            return self.http.describe()
         return self.stdio.command_str()
 
+    def process_config(self) -> StdioConfig | None:
+        """The command that starts the server (None: external HTTP URL)."""
+        return self.http.server if self.http is not None else self.stdio
+
     def new_transport(self) -> Transport:
+        if self.http is not None:
+            return HttpTransport(self.http, read_timeout=max(60.0, self.timeout * 6))
         return StdioTransport(self.stdio)
 
     def connect(self, era: str | None = None, version: str | None = None, handshake: bool = True) -> "Connection":
@@ -63,6 +78,7 @@ class Connection:
 
     # ------------------------------------------------------------ lifecycle
     def open(self, handshake: bool = True) -> None:
+        self.transport.set_era(self.era, self.version)
         self.transport.start()
         self._opened = True
         if self.era == "legacy" and handshake:
@@ -91,9 +107,28 @@ class Connection:
     # ------------------------------------------------------------- helpers
     def wait_timeout(self, timeout: float | None = None) -> float:
         t = self.target.timeout if timeout is None else timeout
-        if not self.client.messages:  # server may still be starting up
+        # A stdio server may still be starting up (HTTP servers are started
+        # and waited for before the first request).
+        if not self.client.messages and self.target.kind == "stdio":
             t = max(t, self.target.startup_timeout)
         return t
+
+    @property
+    def is_http(self) -> bool:
+        return self.target.kind == "http"
+
+    def exchange(self, request_id: Any):
+        """HTTP: the exchange that carried request ``request_id``."""
+        return self.transport.exchange_for(request_id) if self.is_http else None
+
+    def cancel(self, request_id: Any, reason: str = "mcp-tester cancellation") -> None:
+        """Cancel an in-flight request the way the transport/era defines it:
+        2026-07-28 over HTTP closes the response stream; otherwise
+        notifications/cancelled."""
+        if self.is_http and self.era == "modern":
+            self.transport.cancel(request_id)
+        else:
+            self.client.notify("notifications/cancelled", {"requestId": request_id, "reason": reason})
 
     def meta(self, version: str | None = None, capabilities: dict | None = None, **extra: Any) -> dict:
         m = {
@@ -147,9 +182,17 @@ class Connection:
         """Does the server still answer a well-formed request with a result?
         Modern: ``server/discover``; legacy: ``ping``."""
         if self.era == "legacy":
-            r = self.request("ping", None, timeout=timeout)
+            msg = self.build("ping", None)
         else:
-            r = self.request("server/discover", {}, timeout=timeout)
+            msg = self.build("server/discover", {})
+        self.client.send(msg)
+        r = self.client.wait_response(msg["id"], self.wait_timeout(timeout))
+        if r is None and self.is_http:
+            # Over HTTP, any HTTP answer proves the server is alive (e.g. a
+            # legacy session that was never established gets a 400).
+            ex = self.transport.exchange_for(msg["id"])
+            if ex is not None and ex.status is not None:
+                return False, Message(-1, ex.summary(300), 0.0, None, "http-error", f"HTTP {ex.status}")
         return (r is not None and r.kind == "response"), r
 
     def settle(self, timeout: float | None = None) -> tuple[bool, Message | None]:
@@ -262,7 +305,8 @@ def discover_profile(target: Target, era: str = "auto") -> ServerProfile:
                 prof.modern_versions = list(data.get("supported") or []) if isinstance(data, dict) else []
                 prof.notes.append(f"server/discover answered with modern error {r.error.get('code')}")
             elif r is None:
-                prof.notes.append(f"server/discover probe: no response ({c.status().describe()})")
+                prof.notes.append(f"server/discover probe: no response ({c.status().describe()}"
+                                  f"{'; ' + c.transport.exchanges[-1].summary(200) if c.is_http and c.transport.exchanges else ''})")
             else:
                 prof.notes.append(f"server/discover probe: {r.summary(200)} -> treated as legacy")
     if era in ("auto", "legacy", "both"):
@@ -278,7 +322,8 @@ def discover_profile(target: Target, era: str = "auto") -> ServerProfile:
                 if prof.instructions is None:
                     prof.instructions = r.result.get("instructions")
             elif r is None:
-                prof.notes.append(f"initialize: no response ({c.status().describe()})")
+                prof.notes.append(f"initialize: no response ({c.status().describe()}"
+                                  f"{'; ' + c.transport.exchanges[-1].summary(200) if c.is_http and c.transport.exchanges else ''})")
             else:
                 prof.notes.append(f"initialize rejected: {r.summary(200)}")
     if not prof.eras:

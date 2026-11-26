@@ -43,6 +43,7 @@ class SentMessage:
     text: str | None = None  # when valid UTF-8
     b64: str | None = None  # exact bytes otherwise
     framed: bool = True  # False: sent without the trailing newline
+    http: dict | None = None  # HTTP: {"method": "POST", "headers": [[name, value], ...]}
 
     def to_bytes(self) -> bytes:
         if self.b64 is not None:
@@ -64,9 +65,13 @@ class Reproducer:
     wait_after: float = 2.0
     file: str | None = None  # path of the .json written by the reporter
     verified_fresh: bool | None = None  # fuzz: re-checked on a fresh process?
+    transport: str = "stdio"  # stdio | http
+    url: str | None = None  # http: MCP endpoint used
 
     def shell(self, max_chars: int = 6000) -> str | None:
         """A plain-shell one-liner (no tester needed), when practical."""
+        if self.transport == "http":
+            return self.curl(max_chars)
         parts: list[str] = []
         last_t = self.sent[0].t if self.sent else 0.0
         total = 0
@@ -86,6 +91,30 @@ class Reproducer:
         env = " ".join(f"{k}={shlex.quote(v)}" for k, v in self.env.items())
         cd = f"cd {shlex.quote(self.cwd)} && " if self.cwd else ""
         return f"{cd}({'; '.join(parts)}) | {env + ' ' if env else ''}{self.command}"
+
+    def curl(self, max_chars: int = 6000) -> str | None:
+        """curl commands, one per HTTP request (the server must be running;
+        legacy sessions: replace the Mcp-Session-Id by the one the
+        initialize response returns)."""
+        lines = []
+        if self.command:
+            lines.append(f"# start the server first: {self.command}")
+        total = 0
+        for m in self.sent:
+            if m.text is None:
+                return None
+            h = m.http or {}
+            method = h.get("method", "POST")
+            parts = ["curl", "-sS", "-i", "-N", "-X", method, shlex.quote(self.url or "URL")]
+            for k, v in h.get("headers", []):
+                parts += ["-H", shlex.quote(f"{k}: {v}")]
+            if method == "POST":
+                parts += ["--data-binary", shlex.quote(m.text)]
+            total += len(m.text)
+            if total > max_chars:
+                return None
+            lines.append(" ".join(parts))
+        return "\n".join(lines)
 
     def to_dict(self) -> dict:
         d = asdict(self)

@@ -34,6 +34,7 @@ class CheckSpec:
     requires: tuple[str, ...] = ()  # server capabilities, e.g. ("tools",)
     tags: tuple[str, ...] = ()
     description: str = ""
+    transports: tuple[str, ...] = ("stdio", "http")
 
 
 REGISTRY: dict[str, CheckSpec] = {}
@@ -41,7 +42,8 @@ REGISTRY: dict[str, CheckSpec] = {}
 
 def check(id: str, title: str, *, section: str, url: str, level: str, requirement: str,
           severity: Severity, eras: tuple[str, ...] = ("modern", "legacy"),
-          requires: tuple[str, ...] = (), tags: tuple[str, ...] = ()):
+          requires: tuple[str, ...] = (), tags: tuple[str, ...] = (),
+          transports: tuple[str, ...] = ("stdio", "http")):
     def deco(func):
         if id in REGISTRY:
             raise ValueError(f"duplicate check id {id}")
@@ -49,7 +51,7 @@ def check(id: str, title: str, *, section: str, url: str, level: str, requiremen
             id=id, title=title,
             spec=SpecRef(section=section, url=url, level=level, requirement=requirement),
             severity=severity, func=func, eras=eras, requires=requires, tags=tags,
-            description=(func.__doc__ or "").strip(),
+            description=(func.__doc__ or "").strip(), transports=transports,
         )
         return func
     return deco
@@ -170,9 +172,14 @@ class CheckContext:
                       expected="a JSON-RPC response; the server keeps running",
                       observed=f"no response; process {st.describe()}")
             return "crash"
+        if conn.is_http:
+            ex = conn.exchange(request_id) if request_id is not None else conn.transport.last_request_exchange()
+            if ex is not None and ex.done.is_set() and ex.status is not None:
+                return self._http_rejected(conn, what, ex.msg_id, ex)
         ok, r = conn.liveness(timeout=self.target.timeout)
         if r is None:
             st = conn.status()
+            conn.transport.mark_unhealthy()
             self.fail(f"Server stopped responding after {what} (no answer to the request nor to a "
                       f"subsequent liveness probe within {self.target.timeout:.0f}s; process {st.describe()}).",
                       severity=Severity.CRASH, conn=conn,
@@ -195,6 +202,26 @@ class CheckContext:
                                "for in the case of Notifications."))
         return "dropped"
 
+    def _http_rejected(self, conn: Connection, what: str, request_id, ex) -> str:
+        """HTTP: the POST carrying the request was answered, but without a
+        JSON-RPC response for it (an HTML/text error page, an empty 4xx,
+        a 5xx...)."""
+        from .refs import HTTP_REQUEST_RESPONSE
+        if ex.status == 413:
+            self.note(f"{what}: rejected with HTTP 413 (payload too large) without a JSON-RPC body")
+            return "rejected"
+        sev = Severity.MUST if (ex.status < 400 or ex.status >= 500) else Severity.SHOULD
+        null_id = any('"id":null' in m.replace(" ", "") for m in ex.messages)
+        detail = " (a JSON-RPC error with id null although the id was readable)" if null_id else ""
+        self.fail(f"The HTTP request carrying {what} (id {request_id!r}) was answered with HTTP {ex.status} "
+                  f"but no JSON-RPC response for that id{detail}.", severity=sev, conn=conn,
+                  expected="a JSON-RPC response (application/json or text/event-stream) carrying the request id",
+                  observed=ex.summary(400), spec=HTTP_REQUEST_RESPONSE)
+        return "http-rejected"
+
+    def http_exchange(self, conn: Connection, request_id):
+        return conn.exchange(request_id)
+
     def check_alive_after(self, conn: Connection, what: str) -> bool:
         """Property: after any input, the server still answers a well-formed
         request (liveness probe)."""
@@ -206,6 +233,8 @@ class CheckContext:
         ok, r = conn.liveness()
         if r is None:
             st = conn.status()
+            if st.alive:
+                conn.transport.mark_unhealthy()
             sev = Severity.CRASH
             self.fail(f"Server no longer answers after {what} (liveness probe got no response; process "
                       f"{st.describe()}).", severity=sev, conn=conn,
@@ -233,10 +262,12 @@ class CheckContext:
 
 
 # ------------------------------------------------------------------ running
-def applicable(spec: CheckSpec, profile: ServerProfile, era: str) -> str | None:
+def applicable(spec: CheckSpec, profile: ServerProfile, era: str, transport: str = "stdio") -> str | None:
     """Return a skip reason, or None if the check applies."""
     if era not in spec.eras:
         return f"not applicable to the {era} era"
+    if transport not in spec.transports:
+        return f"not applicable to the {transport} transport"
     caps = profile.caps(era)
     for cap in spec.requires:
         if cap not in caps:
@@ -249,7 +280,7 @@ def run_check(spec: CheckSpec, target: Target, profile: ServerProfile, era: str,
     """Run one check. Returns its result plus findings for the global
     invariants observed passively on its connections."""
     t0 = time.monotonic()
-    reason = applicable(spec, profile, era)
+    reason = applicable(spec, profile, era, target.kind)
     if reason:
         return CheckResult(spec.id, spec.title, era, Status.SKIP, notes=[reason], spec=spec.spec), []
     ctx = CheckContext(spec, target, profile, era, config)

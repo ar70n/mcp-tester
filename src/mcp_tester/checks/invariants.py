@@ -10,6 +10,7 @@ from __future__ import annotations
 from .. import spec
 from ..report.model import Finding, Severity, SpecRef
 from ..report.reproducer import from_connection
+from . import refs
 
 INVARIANTS: dict[str, tuple[str, SpecRef, Severity]] = {
     "invalid-message": (
@@ -47,7 +48,34 @@ INVARIANTS: dict[str, tuple[str, SpecRef, Severity]] = {
     ),
 }
 
+# Over Streamable HTTP the same anomalies map to HTTP-specific ids, plus the
+# anomalies only the HTTP transport can observe.
+HTTP_INVARIANTS: dict[str, tuple[str, SpecRef, Severity]] = {
+    "invalid-message": ("http.messages-valid", refs.HTTP_MESSAGES, Severity.MUST),
+    "server-request": ("http.no-server-requests", refs.HTTP_NO_SERVER_REQUESTS, Severity.MUST),
+    "http-no-response": ("http.request-gets-response", refs.HTTP_REQUEST_RESPONSE, Severity.MUST),
+    "http-content-type": ("http.response-content-type", refs.HTTP_REQUEST_RESPONSE, Severity.MUST),
+    "http-notification-status": ("http.notification-202", refs.HTTP_NOTIFICATION_202, Severity.MUST),
+    "http-sse": ("http.sse-well-formed", refs.HTTP_SSE, Severity.SHOULD),
+    "http-5xx": ("http.no-5xx", refs.HTTP_NO_5XX, Severity.SUSPICIOUS),
+}
+
+
+def lookup(kind: str, transport: str = "stdio") -> tuple[str, SpecRef, Severity] | None:
+    """Invariant (check id, spec reference, severity) for an anomaly kind."""
+    if transport == "http" and kind in HTTP_INVARIANTS:
+        return HTTP_INVARIANTS[kind]
+    return INVARIANTS.get(kind)
+
+
 INVARIANT_TITLES = {
+    "http.messages-valid": "HTTP bodies and SSE events carry only valid JSON-RPC messages",
+    "http.no-server-requests": "Server does not send JSON-RPC requests on response streams (2026-07-28)",
+    "http.request-gets-response": "Every request POST is answered with a JSON-RPC response",
+    "http.response-content-type": "Responses to requests are application/json or text/event-stream",
+    "http.notification-202": "Accepted notifications are answered 202 with no body",
+    "http.sse-well-formed": "SSE streams are well-formed",
+    "http.no-5xx": "No HTTP 5xx in answer to client input",
     "stdio.stdout-only-mcp": "stdout carries only valid MCP messages",
     "stdio.no-server-requests": "Server does not send JSON-RPC requests (modern stdio)",
     "jsonrpc.response-id-matches": "Every response carries the id of a request that was sent",
@@ -64,7 +92,7 @@ def invariant_findings(ctx) -> list[Finding]:
                 continue
             if a.kind == "server-request" and ctx.era != "modern":
                 continue  # legacy servers may legitimately send requests (sampling, roots, ping...)
-            inv = INVARIANTS.get(a.kind)
+            inv = lookup(a.kind, ctx.target.kind)
             if inv is None:
                 continue
             cid, ref, sev = inv

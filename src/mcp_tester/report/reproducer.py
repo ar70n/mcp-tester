@@ -21,7 +21,7 @@ def _clip(s: str, n: int = MAX_RECEIVED_CHARS) -> str:
 def from_connection(conn: Connection, upto_sent: int | None = None) -> Reproducer:
     """Reproducer with the exact bytes sent on ``conn`` (optionally only the
     first ``upto_sent`` messages) and what the server answered."""
-    cfg = conn.target.stdio
+    cfg = conn.target.process_config()
     sent_events = conn.transcript.sent_events()
     if upto_sent is not None:
         sent_events = sent_events[:upto_sent]
@@ -30,27 +30,31 @@ def from_connection(conn: Connection, upto_sent: int | None = None) -> Reproduce
         data = ev.data if ev.data is not None else ev.raw.encode("utf-8", "surrogatepass")
         try:
             text = data.decode("utf-8")
-            sent.append(SentMessage(t=round(ev.t, 3), text=text, framed=ev.framed))
+            sent.append(SentMessage(t=round(ev.t, 3), text=text, framed=ev.framed, http=ev.http))
         except UnicodeDecodeError:
-            sent.append(SentMessage(t=round(ev.t, 3), b64=base64.b64encode(data).decode("ascii"), framed=ev.framed))
+            sent.append(SentMessage(t=round(ev.t, 3), b64=base64.b64encode(data).decode("ascii"), framed=ev.framed,
+                                    http=ev.http))
     received = [_clip(r) for r in conn.transcript.received()[:MAX_RECEIVED_IN_REPRO]]
     stderr = [_clip(s, 500) for s in conn.transcript.stderr()[-15:]]
+    is_http = conn.target.kind == "http"
     return Reproducer(
-        command=cfg.command_str(),
-        cwd=cfg.cwd,
-        env=dict(cfg.env),
+        command=cfg.command_str() if cfg else "",
+        cwd=cfg.cwd if cfg else None,
+        env=dict(cfg.env) if cfg else {},
         sent=sent,
         received=received,
         stderr_tail=stderr,
         process_status=conn.status().describe(),
         wait_after=max(2.0, min(conn.target.timeout, 10.0)),
+        transport="http" if is_http else "stdio",
+        url=getattr(conn.transport, "url", None) if is_http else None,
     )
 
 
 def reproducer_from_dict(d: dict) -> Reproducer:
     sent = [SentMessage(**m) for m in d["sent"]]
     keys = {"command", "cwd", "env", "received", "stderr_tail", "process_status", "wait_after",
-            "file", "verified_fresh"}
+            "file", "verified_fresh", "transport", "url"}
     return Reproducer(sent=sent, **{k: d.get(k) for k in keys if k in d})
 
 
@@ -78,7 +82,17 @@ def replay(repro: Reproducer, target: Target, wait_after: float | None = None,
             if kind == "request" and isinstance(obj, dict) and id_key(obj.get("id")) is not None:
                 expected_ids.append(obj.get("id"))
             try:
-                if m.framed:
+                if m.http is not None and conn.is_http:
+                    # Same headers as recorded, except the session id, which
+                    # is the one this replay's initialize obtained.
+                    sid = conn.transport.session_id
+                    hdrs = [(k, sid if (k.lower() == "mcp-session-id" and sid) else v)
+                            for k, v in m.http.get("headers", [])]
+                    client.track_raw(data)
+                    conn.transport.post(data, method=m.http.get("method", "POST"), replace_headers=hdrs)
+                    if obj is not None and isinstance(obj, dict) and obj.get("method") == "initialize":
+                        client.wait_response(obj.get("id"), target.timeout)
+                elif m.framed:
                     client.send_raw(data, track=True)
                 else:
                     conn.transport.send_raw(data, framed=False)

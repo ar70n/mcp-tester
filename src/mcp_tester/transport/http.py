@@ -533,6 +533,11 @@ class HttpTransport(Transport):
             ev = self.transcript.add(Direction.SENT, text, data, True)
             ev.http = {"method": method, "headers": [list(h) for h in hdrs]}
         threading.Thread(target=self._run_exchange, args=(ex,), daemon=True, name=f"http-{ex.seq}").start()
+        if method == "POST" and ex.msg_kind in ("notification", "response"):
+            # Real clients await the (202) answer to a notification before
+            # sending the next message; without this, notifications/initialized
+            # and the first request race each other on separate connections.
+            ex.done.wait(5.0)
         return ex
 
     def _anomaly(self, kind: str, detail: str, raw: str | None = None) -> None:
@@ -580,7 +585,10 @@ class HttpTransport(Transport):
                 ex.body_excerpt = text if len(text) <= BODY_EXCERPT * 4 else text[:BODY_EXCERPT * 4]
                 stripped = text.strip()
                 if stripped and self._looks_like_jsonrpc_body(ex, stripped):
-                    self._deliver(ex, stripped)
+                    if self._is_refusal_of_non_request(ex, stripped):
+                        ex.messages.append(stripped)  # kept for the checks, not a JSON-RPC answer
+                    else:
+                        self._deliver(ex, stripped)
         except (OSError, http.client.HTTPException, ValueError) as e:
             if ex.cancelled:
                 ex.error = ex.error or "cancelled by the tester (stream closed)"
@@ -596,6 +604,19 @@ class HttpTransport(Transport):
                 pass
             self._after_done(ex)
             ex.done.set()
+
+    @staticmethod
+    def _is_refusal_of_non_request(ex: HttpExchange, text: str) -> bool:
+        """2026-07-28 / 2025-11-25 sending-messages: a notification (or
+        response) the server cannot accept gets an HTTP error status whose
+        body MAY be a JSON-RPC error response that has no id."""
+        if ex.msg_kind not in ("notification", "response") or ex.status is None or ex.status < 400:
+            return False
+        try:
+            obj = json.loads(text)
+        except (ValueError, RecursionError):
+            return False
+        return isinstance(obj, dict) and "error" in obj and obj.get("id") is None
 
     def _looks_like_jsonrpc_body(self, ex: HttpExchange, text: str) -> bool:
         """Push a non-SSE body to the JSON-RPC layer when it is (meant to be)
@@ -654,13 +675,15 @@ class HttpTransport(Transport):
         if ex.cancelled:
             return
         if ex.status is None:
-            if ex.msg_kind == "request" and _valid_id(ex.msg_id):
+            if ex.msg_kind in ("request", "invalid") and _valid_id(ex.msg_id):
                 self._inbox.put(TransportEvent("no-response", ex.msg_id, ex))
             return
         excerpt = ex.summary(400)
         if ex.status >= 500:
             self._anomaly("http-5xx", f"HTTP {ex.status} in answer to a {ex.msg_kind} "
                           f"({ex.msg_method or 'unparseable body'})", excerpt)
+        if ex.msg_kind == "invalid" and _valid_id(ex.msg_id) and not self._carries(ex):
+            self._inbox.put(TransportEvent("no-response", ex.msg_id, ex))
         if ex.msg_kind == "request" and _valid_id(ex.msg_id):
             carried = False
             for raw in ex.messages:
@@ -687,6 +710,17 @@ class HttpTransport(Transport):
                               f"{ex.status}{' and a body' if ex.body_len or ex.events else ''} instead of 202 "
                               f"Accepted with no body", excerpt)
 
+    @staticmethod
+    def _carries(ex: HttpExchange) -> bool:
+        for raw in ex.messages:
+            try:
+                obj = json.loads(raw)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(obj, dict) and obj.get("id") == ex.msg_id and type(obj.get("id")) is type(ex.msg_id):
+                return True
+        return False
+
     # ------------------------------------------------------------ receiving
     def receive(self, timeout: float):
         try:
@@ -703,6 +737,13 @@ class HttpTransport(Transport):
 
     def wait_exchange(self, ex: HttpExchange, timeout: float) -> bool:
         return ex.done.wait(timeout)
+
+    def last_request_exchange(self) -> HttpExchange | None:
+        with self._lock:
+            for ex in reversed(self.exchanges):
+                if ex.method == "POST" and ex.msg_kind in ("request", "invalid") and ex.msg_id is not None:
+                    return ex
+        return None
 
     def exchange_for(self, request_id: Any) -> HttpExchange | None:
         with self._lock:

@@ -30,7 +30,7 @@ def _probe_msg(conn, id, extra_params: dict | None = None, top: dict | None = No
 
 @check("stdio.framing", "Messages split across writes or coalesced in one write are handled",
        section=refs.STDIO_FRAMING.section, url=refs.STDIO_FRAMING.url, level="MUST", severity=Severity.MUST,
-       requirement=refs.STDIO_FRAMING.requirement)
+       transports=("stdio",), requirement=refs.STDIO_FRAMING.requirement)
 def framing(ctx: CheckContext) -> None:
     """(1) one message written in two chunks 300 ms apart; (2) two messages
     in a single write; (3) a message terminated by CRLF. A server that
@@ -71,7 +71,7 @@ def framing(ctx: CheckContext) -> None:
 
 @check("stdio.exit-on-eof", "The server exits promptly when its stdin is closed",
        section=refs.STDIO_SHUTDOWN.section, url=refs.STDIO_SHUTDOWN.url, level="SHOULD", severity=Severity.SHOULD,
-       requirement=refs.STDIO_SHUTDOWN.requirement)
+       transports=("stdio",), requirement=refs.STDIO_SHUTDOWN.requirement)
 def exit_on_eof(ctx: CheckContext) -> None:
     conn = ctx.connect()
     ok, _ = conn.liveness()
@@ -216,7 +216,7 @@ def extra_fields(ctx: CheckContext) -> None:
 
 @check("robust.empty-lines", "Blank lines and JSON batches do not break the server",
        section=refs.STDIO_FRAMING.section, url=refs.STDIO_FRAMING.url, level="-", severity=Severity.CRASH,
-       requirement="Each message is a single JSON-RPC request, notification, or response (JSON-RPC batches are not "
+       transports=("stdio",), requirement="Each message is a single JSON-RPC request, notification, or response (JSON-RPC batches are not "
                    "part of MCP since 2025-06-18).")
 def empty_lines(ctx: CheckContext) -> None:
     conn = ctx.connect()

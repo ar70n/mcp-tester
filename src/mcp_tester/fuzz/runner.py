@@ -30,7 +30,7 @@ from hypothesis.errors import Flaky, HypothesisException
 
 from .. import spec
 from ..checks.base import RunConfig
-from ..checks.invariants import INVARIANTS
+from ..checks.invariants import lookup
 from ..client.jsonrpc import id_key
 from ..client.session import Connection, ServerProfile, Target
 from ..report.model import Finding, Severity, SpecRef
@@ -130,6 +130,7 @@ def execute(conn: Connection, case: Case, timeout: float, era: str) -> None:
             st = conn.status()
             if not st.alive:
                 raise ServerDied(f"server process {st.describe()}", case)
+            conn.transport.mark_unhealthy()
             raise ServerHung("server stopped answering (request and liveness probe timed out)", case)
         # Alive: give the original request a little longer before calling it dropped.
         for i in missing:
@@ -143,6 +144,7 @@ def execute(conn: Connection, case: Case, timeout: float, era: str) -> None:
             st = conn.status()
             if not st.alive:
                 raise ServerDied(f"server process {st.describe()}", case)
+            conn.transport.mark_unhealthy()
             raise ServerHung("liveness probe timed out after the case", case)
     # P3: anything malformed on the wire (duplicates, unknown ids, bad errors...)
     for a in client.anomalies[start_anom:]:
@@ -208,9 +210,10 @@ class ServerPool:
             self.conn = None
 
 
-def _finding(exc: PropertyViolation, era: str, repro, verified: bool | None) -> Finding:
-    if isinstance(exc, ProtocolAnomaly) and exc.sub in INVARIANTS:
-        cid, ref, sev = INVARIANTS[exc.sub]
+def _finding(exc: PropertyViolation, era: str, repro, verified: bool | None, transport: str = "stdio") -> Finding:
+    inv = lookup(exc.sub, transport) if isinstance(exc, ProtocolAnomaly) and exc.sub else None
+    if inv is not None:
+        cid, ref, sev = inv
         check_id = f"fuzz.{exc.case.target}.{cid}"
     else:
         sev = {"died": Severity.CRASH, "hung": Severity.CRASH, "dropped": Severity.MUST,
@@ -317,7 +320,7 @@ def run_fuzz(target: Target, profile: ServerProfile, era: str, config: RunConfig
                 verified = type(again) is type(exc)
             repro = from_connection(c)
             c.close()
-            findings.append(_finding(exc, era, repro, verified))
+            findings.append(_finding(exc, era, repro, verified, target.kind))
             log(f"  [{era}] fuzz {name}: {exc.kind} -> {exc.message[:120]} "
                 f"({'reproduced on a fresh process' if verified else 'NOT reproduced on a fresh process'})")
         stats.seconds = time.monotonic() - t0
