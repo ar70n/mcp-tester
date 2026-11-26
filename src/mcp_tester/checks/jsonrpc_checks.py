@@ -165,6 +165,11 @@ def method_not_found(ctx: CheckContext) -> None:
             ctx.fail(f"Unknown method {method!r} returned a success result.", severity=Severity.MUST, conn=conn,
                      expected="error -32601", observed=r.summary(300), spec=refs.JSONRPC_RESPONSE)
             continue
+        if conn.is_http and r.error.get("code") == spec.HEADER_MISMATCH:
+            ex = conn.exchange(msg["id"])
+            if ex is not None and ex.req_header("Mcp-Method") is None:
+                ctx.note(f"method {method!r} cannot be mirrored in Mcp-Method; -32020 is the right answer")
+                continue
         if ctx.error_shape_ok(conn, r, f"unknown method {method!r}") and r.error.get("code") != spec.METHOD_NOT_FOUND:
             ctx.fail(f"Unknown method {method!r} returned error code {r.error.get('code')} instead of -32601.",
                      conn=conn, expected="-32601", observed=r.summary(300), spec=refs.JSONRPC_ERRORS)

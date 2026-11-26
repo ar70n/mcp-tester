@@ -447,6 +447,7 @@ class HttpTransport(Transport):
         self.send_metadata_headers = True
         self.anomaly_sink: Callable[[str, str, str | None], None] | None = None
         self.url = config.url
+        self.secrets: list[tuple[str, str]] = []
 
     # ------------------------------------------------------------ setup
     def start(self) -> None:
@@ -480,7 +481,7 @@ class HttpTransport(Transport):
             version = version or self.protocol_version or spec.MODERN_VERSION
             h.append(("MCP-Protocol-Version", version))
             if self.send_metadata_headers and method is not None and kind == "request" \
-                    and _SAFE_HEADER_VALUE.match(method):
+                    and (method == "" or _SAFE_HEADER_VALUE.match(method)):
                 # (a method that is not header-safe cannot be mirrored: the header is omitted)
                 h.append(("Mcp-Method", method))
                 name = None
@@ -680,6 +681,14 @@ class HttpTransport(Transport):
                         self.protocol_version = v
         if ex.cancelled:
             return
+        # Credentials in HTTP headers or non-JSON bodies (JSON-RPC messages are checked by the client).
+        for name, value in self.secrets:
+            where = [f"header {k}" for k, v in ex.resp_headers if value in v]
+            if ex.body_excerpt and value in ex.body_excerpt and not ex.messages:
+                where.append("body")
+            if where:
+                self._anomaly("secret-leak", f"the value of {name} appears in the HTTP response ({', '.join(where)})",
+                              ex.summary(300))
         if ex.status is None:
             if ex.msg_kind in ("request", "invalid") and _valid_id(ex.msg_id):
                 self._inbox.put(TransportEvent("no-response", ex.msg_id, ex))

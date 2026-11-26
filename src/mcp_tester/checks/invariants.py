@@ -68,7 +68,20 @@ def lookup(kind: str, transport: str = "stdio") -> tuple[str, SpecRef, Severity]
     return INVARIANTS.get(kind)
 
 
+SECRET_LEAK = (
+    "security.no-secret-leak",
+    SpecRef("2026-07-28 security best practices (credential handling)",
+            "https://modelcontextprotocol.io/specification/2026-07-28/basic/security_best_practices", "-",
+            "A server must not disclose the credentials it was configured with (API keys, tokens) to clients: not "
+            "in results, error messages, log notifications or HTTP headers. Security issue: report privately."),
+    Severity.MUST,
+)
+INVARIANTS["secret-leak"] = SECRET_LEAK
+HTTP_INVARIANTS["secret-leak"] = SECRET_LEAK
+
 INVARIANT_TITLES = {
+    "security.no-secret-leak": "Configured credentials never appear in what the server sends",
+    "security.secret-in-stderr": "Configured credentials are not written to stderr",
     "http.messages-valid": "HTTP bodies and SSE events carry only valid JSON-RPC messages",
     "http.no-server-requests": "Server does not send JSON-RPC requests on response streams (2026-07-28)",
     "http.request-gets-response": "Every request POST is answered with a JSON-RPC response",
@@ -87,6 +100,15 @@ INVARIANT_TITLES = {
 def invariant_findings(ctx) -> list[Finding]:
     out: list[Finding] = []
     for conn in ctx.connections:
+        for name, value in ctx.target.secrets:
+            lines = [l for l in conn.transcript.stderr() if value in l]
+            if lines:
+                out.append(Finding(
+                    check_id="security.secret-in-stderr", title=INVARIANT_TITLES["security.secret-in-stderr"],
+                    severity=Severity.SUSPICIOUS, era=ctx.era,
+                    message=f"The value of {name} is written to the server's stderr (client logs).",
+                    spec=SECRET_LEAK[1], observed=lines[0][:300], reproducer=from_connection(conn),
+                    source="invariant", extra={"observed_during": ctx.spec.id}))
         for a in conn.client.anomalies:
             if a.kind in ctx.suppressed_anomalies:
                 continue

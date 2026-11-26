@@ -40,6 +40,9 @@ class Target:
     startup_timeout: float = 30.0  # extra patience until the first byte arrives
     quiet_period: float = 0.5  # how long to listen for unexpected extra messages
     http: HttpConfig | None = None
+    # (name, value) of credentials given to the server: any appearance of a
+    # value in what the server sends back is reported as a leak.
+    secrets: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def kind(self) -> str:
@@ -72,6 +75,9 @@ class Connection:
         self.version = version or (spec.MODERN_VERSION if era == "modern" else spec.LEGACY_VERSION)
         self.transport = target.new_transport()
         self.client = JsonRpcClient(self.transport, id_prefix=id_prefix)
+        self.client.secrets = list(target.secrets)
+        if hasattr(self.transport, "secrets"):
+            self.transport.secrets = list(target.secrets)
         self.initialize_response: Message | None = None
         self._opened = False
         self.closed_by_tester = False

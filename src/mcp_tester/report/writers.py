@@ -12,8 +12,16 @@ from ..report.model import Finding, Severity, Status
 SECRET_NAME = re.compile(r"(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE|CREDENTIAL|AUTH)", re.I)
 
 
+_EXTRA: dict[str, str] = {}
+
+
+def register_secret(name: str, value: str) -> None:
+    """Also redact a credential handed to the server (``--env``)."""
+    _EXTRA[name] = value
+
+
 def secret_values() -> list[tuple[str, str]]:
-    out = []
+    out = [(k, v) for k, v in _EXTRA.items() if v]
     for k, v in os.environ.items():
         if SECRET_NAME.search(k) and v and len(v) >= 8:
             out.append((k, v))

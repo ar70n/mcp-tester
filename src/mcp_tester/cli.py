@@ -86,14 +86,18 @@ def _make_target(a):
         opts = DockerOptions(image=a.docker, network="none" if a.stdio else "internal", memory=memory_max or "1g",
                              extra=list(a.docker_arg))
         cfg = dockerize(cfg, opts, http=not a.stdio)
+    from .report.writers import SECRET_NAME, register_secret
+    secrets = [(k, v) for k, v in a.env if SECRET_NAME.search(k) and len(v) >= 6]
+    for k, v in secrets:
+        register_secret(k, v)
     if a.stdio:
-        return Target(cfg, timeout=a.timeout, startup_timeout=a.startup_timeout)
+        return Target(cfg, timeout=a.timeout, startup_timeout=a.startup_timeout, secrets=secrets)
     url = a.http or f"http://127.0.0.1:{{port}}{a.path}"
     http = HttpConfig(url=url, server=cfg, port=a.port, ready_timeout=a.ready_timeout, origin=a.origin)
     if getattr(a, "docker", None) and cfg is not None:
         from .transport.docker import attach_http
         attach_http(http, cfg, a.port or 8080, a.path)
-    return Target(None, timeout=a.timeout, startup_timeout=a.startup_timeout, http=http)
+    return Target(None, timeout=a.timeout, startup_timeout=a.startup_timeout, http=http, secrets=secrets)
 
 
 def cmd_run(a) -> int:

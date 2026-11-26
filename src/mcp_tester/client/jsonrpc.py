@@ -175,6 +175,7 @@ class JsonRpcClient:
         # HTTP: requests whose exchange ended without a JSON-RPC response for
         # them (id key -> the HttpExchange); waiting longer is pointless.
         self.finished_without_response: dict[tuple, Any] = {}
+        self.secrets: list[tuple[str, str]] = []  # (name, value) that must never come back
         if hasattr(transport, "anomaly_sink"):
             transport.anomaly_sink = self._transport_anomaly
 
@@ -242,6 +243,11 @@ class JsonRpcClient:
         obj, kind, problem = classify(raw)
         msg = Message(len(self.messages), raw, time.monotonic() - self._t0, obj, kind, problem)
         self.messages.append(msg)
+        for name, value in self.secrets:
+            if value in raw or json.dumps(value)[1:-1] in raw:
+                self.anomalies.append(Anomaly("secret-leak", f"the value of {name} (a credential given to the "
+                                              f"server) appears in a message sent to the client",
+                                              msg.index, msg.summary()))
         if kind == "invalid":
             self.anomalies.append(Anomaly("invalid-message", problem or "invalid", msg.index, msg.summary()))
             return msg
