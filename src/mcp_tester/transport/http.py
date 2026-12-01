@@ -763,9 +763,13 @@ class HttpTransport(Transport):
         return None
 
     def exchange_for(self, request_id: Any) -> HttpExchange | None:
+        """The POST that carried ``request_id``: a request, or an invalid body
+        whose id is readable (e.g. no ``method``), so that an HTTP-level
+        rejection of it is judged as such and not as a silent drop."""
         with self._lock:
             for ex in reversed(self.exchanges):
-                if ex.msg_kind == "request" and ex.msg_id == request_id and type(ex.msg_id) is type(request_id):
+                if ex.msg_kind in ("request", "invalid") and ex.method == "POST" and ex.msg_id == request_id \
+                        and type(ex.msg_id) is type(request_id):
                     return ex
         return None
 

@@ -35,6 +35,8 @@ from .base import Direction, ProcessStatus, Transcript, Transport, TransportClos
 
 _EOF = object()
 MAX_LINE_BYTES = 64 * 1024 * 1024  # protect the tester from runaway output
+# How long status() waits for a server whose stdout hit EOF to finish exiting.
+EXIT_GRACE_S = 2.0
 MAX_STDERR_LINES = 2000
 
 
@@ -118,6 +120,7 @@ class StdioTransport(Transport):
         self._outbox: queue.Queue = queue.Queue()
         self._threads: list[threading.Thread] = []
         self._stdout_eof = False
+        self._exit_waited = False
         self._stderr_lines = 0
         self._input_closed = False
 
@@ -273,6 +276,17 @@ class StdioTransport(Transport):
         if self._proc is None:
             return ProcessStatus(alive=False)
         rc = self._proc.poll()
+        if rc is None and self._stdout_eof and not self._exit_waited:
+            # stdout reached EOF, so the server is most likely exiting. The
+            # kernel closes a dying process's descriptors before the process
+            # can be reaped, so poll() can still say "running" for a moment
+            # (long enough to matter on a loaded machine: a crash then read
+            # as "alive"). Give it a short grace period, once.
+            self._exit_waited = True
+            try:
+                rc = self._proc.wait(timeout=EXIT_GRACE_S)
+            except subprocess.TimeoutExpired:
+                rc = None
         if rc is None:
             return ProcessStatus(alive=True)
         if rc < 0:
