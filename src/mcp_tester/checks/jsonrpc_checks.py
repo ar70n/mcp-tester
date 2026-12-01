@@ -285,6 +285,41 @@ def notifications_no_response(ctx: CheckContext) -> None:
                  conn=conn, expected="no response to any notification", observed=extra[0].summary(400))
 
 
+def _retry_refused_connections(ctx: CheckContext, conn, sent: list, missing: list) -> list:
+    """HTTP only. The tester opens one TCP connection per POST, so a burst of
+    30 requests is also a burst of 30 connections. A server whose listen
+    backlog overflows (machine under load) has the kernel reset some of them
+    before any HTTP answer: that is a transport event that depends on our
+    connection strategy and on the load, not a dropped JSON-RPC response.
+
+    Those requests (exchange ended with a socket error and no HTTP status)
+    are sent again one at a time under a fresh id; the fresh id replaces the
+    old one in ``sent`` so the cross-talk check below also covers the answer.
+    A request that got an HTTP answer without its JSON-RPC response, or whose
+    retry also fails, stays missing: that is the real drop this check is for.
+    Returns the ids still missing."""
+    still = []
+    retried = []
+    for rid in missing:
+        ex = conn.exchange(rid)
+        if ex is None or ex.status is not None or not ex.error or ex.cancelled:
+            still.append(rid)
+            continue
+        i = next(i for i, (r, _, _) in enumerate(sent) if r == rid)
+        _, kind, msg = sent[i]
+        new_id = f"{rid}-retry"
+        conn.send({**msg, "id": new_id})
+        if conn.wait(new_id) is None:
+            still.append(rid)
+            continue
+        sent[i] = (new_id, kind, {**msg, "id": new_id})
+        retried.append(f"{rid!r} ({ex.error})")
+    if retried:
+        ctx.note(f"{len(retried)} of 30 simultaneous connections failed before any HTTP answer and were answered "
+                 f"when retried one at a time (listen backlog overflow under load?): " + "; ".join(retried[:5]))
+    return still
+
+
 @check("jsonrpc.concurrent-requests", "Interleaved requests each get exactly one correctly-correlated response",
        section="2026-07-28 basic/index#responses; basic/index#statelessness", url=spec.url("basic/index#responses"),
        level="MUST", severity=Severity.MUST,
@@ -313,9 +348,9 @@ def concurrent_requests(ctx: CheckContext) -> None:
         if p is not None:
             msg["params"] = p
         conn.send(msg)
-        sent.append((rid, kind))
-    conn.client.wait_all([rid for rid, _ in sent], conn.wait_timeout() * 2)
-    missing = [rid for rid, _ in sent if not conn.client.responses_for(rid)]
+        sent.append((rid, kind, msg))
+    conn.client.wait_all([rid for rid, _, _ in sent], conn.wait_timeout() * 2)
+    missing = [rid for rid, _, _ in sent if not conn.client.responses_for(rid)]
     if missing:
         if not conn.status().alive:
             ctx.check_alive_after(conn, "30 concurrent requests")
@@ -327,6 +362,8 @@ def concurrent_requests(ctx: CheckContext) -> None:
         # stays missing no matter how long we wait.
         conn.client.wait_all(missing, max(conn.wait_timeout() * 6, 15.0))
         missing = [rid for rid in missing if not conn.client.responses_for(rid)]
+    if missing and conn.is_http:
+        missing = _retry_refused_connections(ctx, conn, sent, missing)
     if missing:
         observed = f"{30 - len(missing)} responses"
         if conn.is_http:
@@ -343,7 +380,7 @@ def concurrent_requests(ctx: CheckContext) -> None:
             observed += "; " + "; ".join(notes)
         ctx.fail(f"{len(missing)} of 30 concurrent requests got no response (ids {missing[:5]}...).", conn=conn,
                  expected="30 responses", observed=observed)
-    for rid, kind in sent:
+    for rid, kind, _ in sent:
         rs = conn.client.responses_for(rid)
         if not rs:
             continue

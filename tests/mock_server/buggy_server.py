@@ -895,8 +895,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_messages(c.gather(0.3), rid)
 
 
+class _Server(ThreadingHTTPServer):
+    # socketserver's default listen backlog is 5. The tester opens one TCP
+    # connection per POST, so a burst of 30 concurrent requests overflowed the
+    # accept queue on a loaded machine and the kernel reset some connections
+    # (seen as ConnectionResetError, ListenOverflows growing in
+    # /proc/net/netstat). Real servers use far larger backlogs (uvicorn 2048,
+    # Node 511), so the mock should not be the odd one out. MOCK_HTTP_BACKLOG
+    # brings the small backlog back, to exercise the check's retry path.
+    request_queue_size = int(os.environ.get("MOCK_HTTP_BACKLOG") or 128)
+
+
 def serve_http(era: str, bugs: set, port: int) -> None:
-    httpd = ThreadingHTTPServer((os.environ.get("HOST") or "127.0.0.1", port), Handler)
+    httpd = _Server((os.environ.get("HOST") or "127.0.0.1", port), Handler)
     httpd.daemon_threads = True
     httpd.fe = Frontend(era, bugs)  # type: ignore[attr-defined]
     print(f"buggy-mock listening on http://127.0.0.1:{httpd.server_address[1]}/mcp", file=sys.stderr, flush=True)

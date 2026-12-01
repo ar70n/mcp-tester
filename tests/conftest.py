@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -32,7 +33,8 @@ def mock_target(era: str = "modern", bugs=(), timeout: float = 2.0) -> Target:
 
 def mock_http_target(era: str = "modern", bugs=(), timeout: float = 2.0) -> Target:
     cmd = mock_command(era, bugs) + " --transport http --port {port}"
-    srv = StdioConfig(command=cmd, nice=None, memory_max=None)
+    srv = StdioConfig(command=cmd, nice=None, memory_max=None,
+                      env={k: v for k, v in os.environ.items() if k == "MOCK_HTTP_BACKLOG"})
     http = HttpConfig(url="http://127.0.0.1:{port}/mcp", server=srv, ready_timeout=20.0)
     return Target(None, timeout=timeout, startup_timeout=10.0, quiet_period=0.3, http=http)
 
