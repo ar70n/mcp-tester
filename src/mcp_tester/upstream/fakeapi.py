@@ -80,6 +80,9 @@ def _exa_ok(method: str, path: str, body: Any) -> Any:
                 "results": [{"id": "https://example.com/a", "url": "https://example.com/a",
                              "title": "Example", "text": "Example page text."}],
                 "statuses": [{"id": "https://example.com/a", "status": "success", "source": "cached"}]}
+    if path.startswith("/agent/runs/") and method == "GET":  # agent_run resumed with a runId: polled
+        return {"id": "agent_run_1", "object": "agent_run", "status": "completed", "createdAt": 1,
+                "output": {"content": "Agent output text."}}
     if path.startswith("/research/v1/") or method == "GET":
         return {"researchId": "r_1", "id": "r_1", "status": "completed", "createdAt": 1,
                 "output": {"content": "Research report text."}, "data": []}
@@ -88,13 +91,151 @@ def _exa_ok(method: str, path: str, body: Any) -> Any:
     return {"id": "agent_run_1", "status": "completed", "results": [], "output": {"content": "ok"}}
 
 
+class RawBody:
+    """A non-JSON OK body from a profile (e.g. multipart). Scenarios that rewrite
+    JSON leave it as is; those that cut or corrupt bytes work on ``data``."""
+
+    def __init__(self, content_type: str, data: bytes):
+        self.content_type, self.data = content_type, data
+
+
+def _encode(obj: Any) -> bytes:
+    return obj.data if isinstance(obj, RawBody) else json.dumps(obj).encode("utf-8")
+
+
+SB_REF = "abcdefghijklmnopqrst"  # 20 letters, like a real project ref
+SB_NOW = "2026-01-01T00:00:00.000Z"
+
+
+def _sb_project(ref: str = SB_REF) -> dict:
+    return {"id": ref, "ref": ref, "organization_id": "acme", "organization_slug": "acme", "name": "Project",
+            "region": "us-east-1", "created_at": SB_NOW, "status": "ACTIVE_HEALTHY",
+            "database": {"host": f"db.{ref}.supabase.co", "version": "17.6.1.054", "postgres_engine": "17",
+                         "release_channel": "ga"}}
+
+
+def _sb_branch() -> dict:
+    return {"id": "11111111-1111-4111-8111-111111111111", "name": "dev", "project_ref": "bcdefghijklmnopqrstu",
+            "parent_project_ref": SB_REF, "is_default": False, "persistent": False, "status": "FUNCTIONS_DEPLOYED",
+            "created_at": SB_NOW, "updated_at": SB_NOW, "with_data": False}
+
+
+SB_DOCS_SCHEMA = ("schema { query: RootQueryType } type RootQueryType { searchDocs(query: String!, limit: Int): "
+                  "SearchResultCollection } type SearchResultCollection { nodes: [SearchResult!]! } "
+                  "type SearchResult { title: String href: String content: String }")
+SB_TABLE_ROW = {"id": 16385, "schema": "public", "name": "todos", "rls_enabled": True, "rls_forced": False,
+                "replica_identity": "DEFAULT", "bytes": 8192, "size": "8192 bytes", "live_rows_estimate": 1,
+                "dead_rows_estimate": 0, "comment": None, "partition_of": None, "primary_keys": [],
+                "relationships": []}
+SB_EXTENSION_ROW = {"name": "pgcrypto", "schema": "extensions", "default_version": "1.3", "installed_version": "1.3",
+                    "comment": "cryptographic functions"}
+
+
+def _graphql_query(path: str) -> str:
+    from urllib.parse import parse_qs, urlsplit
+    return (parse_qs(urlsplit(path).query).get("query") or [""])[0]
+
+
+def _supabase_ok(method: str, path: str, body: Any) -> Any:
+    """Supabase Management API (api.supabase.com), shapes from supabase/mcp's dev/mock-api.ts.
+    Many endpoints answer with a bare array at the root. Also the docs Content API
+    (supabase.com/docs/api/graphql) and the feedback endpoint (a supabase.co PostgREST)."""
+    import re
+    p = path.split("?")[0].rstrip("/")
+    seg = p.split("/")
+    if p == "/docs/api/graphql":
+        if "".join(_graphql_query(path).split()) == "{schema}":
+            return {"data": {"schema": SB_DOCS_SCHEMA}}
+        return {"data": {"searchDocs": {"nodes": [{"title": "Row Level Security", "href": "https://supabase.com/docs/a",
+                                                   "content": "Example docs text."}]}}}
+    if p == "/rest/v1/rpc/submit_interfaces_feedback":
+        return "22222222-2222-4222-8222-222222222222"  # the delete token, a bare JSON string
+    if p.startswith("/rest/v1/"):
+        return []
+    if p == "/v1/organizations":
+        return [{"id": "acme", "slug": "acme", "name": "Acme"}]
+    if re.fullmatch(r"/v1/organizations/[^/]+", p):
+        return {"id": "acme", "name": "Acme", "plan": "pro", "opt_in_tags": [], "allowed_release_channels": ["ga"]}
+    if p == "/v1/projects":
+        return [_sb_project()] if method == "GET" else {k: v for k, v in _sb_project().items() if k != "database"}
+    if re.fullmatch(r"/v1/projects/[^/]+", p):
+        return _sb_project(seg[3])
+    if p.endswith("/database/query"):
+        sql = body.get("query", "") if isinstance(body, dict) else ""
+        if "relrowsecurity" in sql:  # pg-meta tables.sql (list_tables)
+            return [dict(SB_TABLE_ROW)]
+        if "default_version" in sql:  # pg-meta extensions.sql (list_extensions)
+            return [dict(SB_EXTENSION_ROW)]
+        return [{"?column?": 1}]
+    if p.endswith("/database/migrations"):
+        return [{"version": "20260101000000", "name": "init"}] if method == "GET" else {}
+    if p.endswith("/api-keys/legacy"):
+        return {"enabled": True}
+    if p.endswith("/api-keys"):
+        return [{"api_key": "sb_publishable_AbCdEfGhIjKlMnOpQrStUv_0123456", "id": "publishable-default",
+                 "name": "default", "type": "publishable"}]
+    if p.endswith("/branches") or "/branches/" in p:
+        return [_sb_branch()] if method == "GET" and p.endswith("/branches") else _sb_branch()
+    if p.endswith("/functions"):
+        return [{"id": "f1", "slug": "hello", "name": "hello", "status": "ACTIVE", "version": 1,
+                 "created_at": 1, "updated_at": 1, "verify_jwt": True, "import_map": False,
+                 "entrypoint_path": "index.ts"}]
+    if p.endswith("/body") and "/functions/" in p:  # the deployed files, as multipart/form-data
+        b = "mcpt-boundary"
+        part = (f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="index.ts"\r\n'
+                f"Content-Type: application/typescript\r\n\r\nDeno.serve(() => new Response('ok'))\r\n--{b}--\r\n")
+        return RawBody(f"multipart/form-data; boundary={b}", part.encode())
+    if "/functions/" in p:
+        return {"id": "f1", "slug": seg[-1], "name": seg[-1], "status": "ACTIVE", "version": 1,
+                "created_at": 1, "updated_at": 1, "verify_jwt": True, "entrypoint_path": "index.ts"}
+    if p.endswith("/storage/buckets"):
+        return [{"id": "b1", "name": "public", "owner": "", "public": True, "created_at": SB_NOW,
+                 "updated_at": SB_NOW}]
+    if p.endswith("/config/storage"):
+        return {"fileSizeLimit": 52428800, "features": {"imageTransformation": {"enabled": True},
+                                                       "s3Protocol": {"enabled": False}}}
+    if p.endswith("/secrets"):
+        return []
+    if "/advisors/" in p:
+        return {"lints": []}
+    if p.endswith("/types/typescript"):
+        return {"types": "export type Json = string"}
+    if "/analytics/endpoints/logs" in p:
+        return {"result": [{"timestamp": 1, "event_message": "Example log line."}]}
+    if p == "/v1/profile":
+        return {"id": "mock-user", "username": "mock", "primary_email": "mock@example.com"}
+    if "/notebooks" in p:
+        attrs = {"name": "Notebook", "description": None, "favorite": False, "inserted_at": SB_NOW,
+                 "updated_at": SB_NOW, "owner": {"id": 1, "username": "mock"}, "updated_by": None}
+        if p.endswith("/notebooks") and method == "GET":
+            return {"data": [{"id": "n1", "type": "notebook", "attributes": attrs}], "links": {"next": None}}
+        content = {"schema_version": 1, "cells": [{"id": "c1", "type": "markdown", "text": "Notes."},
+                                                  {"id": "c2", "type": "database", "sql": "select 1",
+                                                   "row_limit": 100}]}
+        return {"data": {"id": "n1", "type": "notebook", "attributes": {**attrs, "content": content}}}
+    return {}
+
+
 def _generic_ok(method: str, path: str, body: Any) -> Any:
     return {"results": [{"title": "Example", "url": "https://example.com/a", "content": "Example text."}]}
 
 
 PROFILES: dict[str, Callable[[str, str, Any], Any]] = {
-    "tavily": _tavily_ok, "exa": _exa_ok, "generic": _generic_ok,
+    "tavily": _tavily_ok, "exa": _exa_ok, "supabase": _supabase_ok, "generic": _generic_ok,
 }
+
+
+def _supabase_stable(method: str, path: str) -> bool:
+    # tools/list fetches the docs GraphQL schema (search_docs' description), and a
+    # failure there takes the whole list down (a separate finding). Keep it out of
+    # the scenario so that the faults reach the tool calls.
+    return path.split("?")[0].rstrip("/") == "/docs/api/graphql" and \
+        "".join(_graphql_query(path).split()) == "{schema}"
+
+
+# Requests that get the profile's OK answer whatever the scenario: what the
+# server needs just to list its tools.
+STABLE: dict[str, Callable[[str, str], bool]] = {"supabase": _supabase_stable}
 
 TEXT_KEYS = {"content", "raw_content", "text", "title", "answer", "highlights", "summary", "author"}
 
@@ -171,6 +312,8 @@ def _huge(ok: Any) -> Reply:
 
 
 def _many_results(ok: Any) -> Reply:
+    if isinstance(ok, list):  # a bare array at the root (e.g. Supabase's list endpoints)
+        return Reply(200, [copy.deepcopy(ok[0]) for _ in range(20000)] if ok else ok)
     key = _results_key(ok)
     if key and isinstance(ok[key], list) and ok[key]:
         ok = dict(ok)
@@ -179,6 +322,8 @@ def _many_results(ok: Any) -> Reply:
 
 
 def _wrong_types(ok: Any) -> Reply:
+    if isinstance(ok, list):
+        return Reply(200, "not-a-list")
     key = _results_key(ok)
     if key:
         ok = dict(ok)
@@ -187,6 +332,8 @@ def _wrong_types(ok: Any) -> Reply:
 
 
 def _bad_items(ok: Any) -> Reply:
+    if isinstance(ok, list):
+        return Reply(200, [None, 42, "string-item", [], {"unexpected": True}])
     key = _results_key(ok)
     if key:
         ok = dict(ok)
@@ -210,7 +357,7 @@ SCENARIOS: dict[str, tuple[str, str, Callable[[Any, dict], Reply]]] = {
     "json-empty-object": ("malformed", "tool-error", lambda ok, r: Reply(200, {})),
     "json-array": ("malformed", "tool-error", lambda ok, r: Reply(200, [])),
     "json-string": ("malformed", "tool-error", lambda ok, r: Reply(200, "unexpected string")),
-    "broken-json": ("malformed", "tool-error", lambda ok, r: Reply(200, raw=json.dumps(ok).encode()[: max(8, len(json.dumps(ok)) // 2)], headers={"Content-Type": "application/json"})),
+    "broken-json": ("malformed", "tool-error", lambda ok, r: Reply(200, raw=_encode(ok)[: max(8, len(_encode(ok)) // 2)], headers={"Content-Type": ok.content_type if isinstance(ok, RawBody) else "application/json"})),
     "html-200": ("malformed", "tool-error", lambda ok, r: Reply(200, raw=b"<html><body><h1>Login to the Wi-Fi network</h1></body></html>", headers={"Content-Type": "text/html"})),
     "results-wrong-type": ("malformed", "tool-error", lambda ok, r: _wrong_types(ok)),
     "results-bad-items": ("malformed", "either", lambda ok, r: _bad_items(ok)),
@@ -220,7 +367,7 @@ SCENARIOS: dict[str, tuple[str, str, Callable[[Any, dict], Reply]]] = {
     "close-no-response": ("transport", "tool-error", lambda ok, r: Reply(action="close")),
     # odd but valid content
     "weird-unicode": ("content", "success", lambda ok, r: Reply(200, _map_text(ok, lambda s: s + " " + WEIRD_UNICODE))),
-    "lone-surrogate": ("content", "either", lambda ok, r: Reply(200, raw=json.dumps(_map_text(ok, lambda s: s + " \ud800 \udfff")).encode(), headers={"Content-Type": "application/json"})),
+    "lone-surrogate": ("content", "either", lambda ok, r: Reply(200, _map_text(ok, lambda s: s + " \ud800 \udfff"))),
     "huge-text": ("size", "either", lambda ok, r: _huge(ok)),
     "many-results": ("size", "either", lambda ok, r: _many_results(ok)),
     # error statuses
@@ -308,10 +455,12 @@ class DataHandler(BaseHTTPRequestHandler):
             parsed = json.loads(body) if body else None
         except ValueError:
             parsed = None
-        path = self.path.split("?", 1)[0]
-        ok = PROFILES.get(profile, _generic_ok)(self.command, path, parsed)
+        ok = PROFILES.get(profile, _generic_ok)(self.command, self.path, parsed)
+        stable = STABLE.get(profile)
         if host.split(":")[0] == REDIRECT_TARGET:
             reply = Reply(200, ok)  # the redirect landed: answer normally
+        elif stable and stable(self.command, self.path):
+            reply = Reply(200, ok)
         else:
             reply = SCENARIOS[scenario][2](ok, {**req, "body": body})
         self._send(reply, release)
@@ -330,17 +479,20 @@ class DataHandler(BaseHTTPRequestHandler):
             release.wait(3600)
             self.close_connection = True
             return
-        raw = reply.raw if reply.raw is not None else json.dumps(reply.body).encode("utf-8")
-        headers = {"Content-Type": "application/json", **reply.headers}
+        raw = reply.raw if reply.raw is not None else _encode(reply.body)
+        ctype = reply.body.content_type if isinstance(reply.body, RawBody) else "application/json"
+        headers = {"Content-Type": ctype, **reply.headers}
         if "Location" in headers:
             headers["Location"] = headers["Location"].format(scheme=self.scheme, path=self.path)
         self.send_response(reply.status)
         for k, v in headers.items():
             self.send_header(k, v)
         if reply.action == "trickle":
-            # Headers now, then one byte every 2 s for up to an hour: a body
-            # that never completes but keeps the connection busy.
-            self.send_header("Content-Length", str(len(raw)))
+            # Headers now, then one byte every 2 s: a body that never completes
+            # but keeps the connection busy. The declared length is one byte
+            # more than what is ever sent, so that a small body (e.g. `{}`)
+            # does not complete within the hang timeout either.
+            self.send_header("Content-Length", str(len(raw) + 1))
             self.end_headers()
             for b in raw:
                 if release.wait(2):
@@ -350,6 +502,7 @@ class DataHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 except OSError:
                     break
+            release.wait(3600)
             self.close_connection = True
             return
         if reply.action == "short-body":
@@ -407,6 +560,13 @@ class ControlHandler(BaseHTTPRequestHandler):
         self._reply(200, {"ok": True})
 
 
+class Server(ThreadingHTTPServer):
+    # The default listen backlog (5) overflows when a server under test fires all
+    # its tool calls at once, and the kernel resets the extra connections: the
+    # server then reports "fetch failed" for requests that never reached us.
+    request_queue_size = 128
+
+
 def serve(server: ThreadingHTTPServer) -> threading.Thread:
     server.daemon_threads = True
     t = threading.Thread(target=server.serve_forever, daemon=True)
@@ -423,16 +583,16 @@ def main() -> None:
     ap.add_argument("--cert", help="PEM certificate chain for the impersonated host names")
     ap.add_argument("--key", help="PEM private key")
     a = ap.parse_args()
-    serve(ThreadingHTTPServer((a.bind, a.http_port), DataHandler))
+    serve(Server((a.bind, a.http_port), DataHandler))
     if a.cert and a.key:
-        tls = ThreadingHTTPServer((a.bind, a.https_port), TlsDataHandler)
+        tls = Server((a.bind, a.https_port), TlsDataHandler)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(a.cert, a.key)
         tls.socket = ctx.wrap_socket(tls.socket, server_side=True)
         serve(tls)
     print(f"fakeapi: data http:{a.http_port} https:{a.https_port if a.cert else '-'} control:{a.control_port}",
           flush=True)
-    ThreadingHTTPServer((a.bind, a.control_port), ControlHandler).serve_forever()
+    Server((a.bind, a.control_port), ControlHandler).serve_forever()
 
 
 if __name__ == "__main__":
