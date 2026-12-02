@@ -43,6 +43,7 @@ HTTP_CASES = {
     "http-version-header-optional": ("modern", ["http.version-header-missing"], {"http.version-header-missing"}),
     "http-unsupported-version-200": ("modern", ["http.unsupported-version"], {"http.unsupported-version"}),
     "http-method-not-found-200": ("modern", ["http.method-not-found-404"], {"http.method-not-found-404"}),
+    "http-removed-methods-served": ("modern", ["http.removed-methods-404"], {"http.removed-methods-404"}),
     "http-notification-200": ("modern", ["http.notification-accepted"], {"http.notification-accepted"}),
     "http-500-on-bad-json": ("modern", ["http.malformed-body"], {"http.malformed-body", "http.no-5xx"}),
     "http-batch": ("modern", ["http.batch"], {"http.batch"}),

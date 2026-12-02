@@ -69,6 +69,7 @@ BUGS = {
     "http-version-header-optional": "serves 2026-07-28 requests that lack MCP-Protocol-Version",
     "http-unsupported-version-200": "answers -32022 with HTTP 200",
     "http-method-not-found-200": "answers -32601 with HTTP 200",
+    "http-removed-methods-served": "modern: still answers ping, a method removed by 2026-07-28",
     "http-notification-200": "answers notifications with 200 and a JSON body",
     "http-500-on-bad-json": "invalid JSON bodies make it answer 500 with a traceback",
     "http-batch": "processes JSON-RPC batches",
@@ -121,6 +122,12 @@ def has_lone_surrogate(v) -> bool:
     if isinstance(v, list):
         return any(has_lone_surrogate(x) for x in v)
     return False
+
+
+def has_modern_envelope(params) -> bool:
+    """A request that carries the 2026-07-28 per-request _meta (protocol version)."""
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    return isinstance(meta, dict) and "io.modelcontextprotocol/protocolVersion" in meta
 
 
 def valid_id(i) -> bool:
@@ -263,6 +270,11 @@ class Server:
         params = params or {}
         if method == "initialize":
             if self.mode == "modern" or self.pinned == "modern":
+                if has_modern_envelope(params):
+                    # `initialize` does not exist in 2026-07-28: sent with the
+                    # modern envelope it is an unknown method (over HTTP:
+                    # 404 + -32601, as the TypeScript SDK v2 answers).
+                    raise RpcError(-32601, "Method not found: initialize")
                 raise RpcError(-32022, f"Unsupported protocol version; this server supports {MODERN}",
                                {"supported": [MODERN], "requested": params.get("protocolVersion")})
             return self.initialize(rid, params)
@@ -281,6 +293,8 @@ class Server:
                 return self.result(rid, {})
         else:
             self.check_modern_meta(params)
+            if method == "ping" and "http-removed-methods-served" in self.bugs:
+                return self.result(rid, {})
             if "server-request" in self.bugs and method == "tools/list":
                 self.write({"jsonrpc": "2.0", "id": "srv-1", "method": "roots/list"})
         handler = {
@@ -726,7 +740,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def route(self, msg, sid, method, has_id, rid, is_response):
         mode = self.fe.mode
-        if mode != "modern" and (sid is not None or method == "initialize" or mode == "legacy"):
+        # A dual-era server picks the era per request: an `initialize` that
+        # carries the modern envelope is a 2026-07-28 request (where the
+        # method does not exist), not a legacy handshake.
+        legacy_init = method == "initialize" and not has_modern_envelope(msg.get("params"))
+        if mode != "modern" and (sid is not None or legacy_init or mode == "legacy"):
             return self.serve_legacy(msg, sid, method, has_id, rid, is_response)
         return self.serve_modern(msg, method, has_id, rid, is_response)
 
@@ -828,13 +846,16 @@ class Handler(BaseHTTPRequestHandler):
             return 200
         return 400
 
-    def send_messages(self, out: list, rid, extra=None) -> None:
+    def send_messages(self, out: list, rid, extra=None, legacy: bool = False) -> None:
         if getattr(self, "streamed", False):
             return
         if not out:
             return self.reply_empty(200, extra)  # nothing to say: the request is "dropped"
         mine = [m for m in out if isinstance(m, dict) and m.get("id") == rid]
-        status = self.status_for(mine[0] if mine else out[0])
+        # 2025-11-25 answers JSON-RPC errors in-band with HTTP 200; its 404
+        # means "session not found" (a client must then start a new session).
+        # The 400/404 statuses for JSON-RPC errors are 2026-07-28 only.
+        status = 200 if legacy else self.status_for(mine[0] if mine else out[0])
         sse = len(out) > 1 or not self.wants_json or "http-sse-when-json-only" in self.bugs
         if sse:
             return self.reply_sse(status, out, extra)
@@ -855,7 +876,7 @@ class Handler(BaseHTTPRequestHandler):
                 with fe.lock:
                     fe.sessions[new] = srv
                 extra["Mcp-Session-Id"] = new
-            return self.send_messages(out, rid, extra)
+            return self.send_messages(out, rid, extra, legacy=True)
         if sid is None:
             return self.reply(400, err(rid if has_id else None, -32000, "Bad Request: missing Mcp-Session-Id"))
         with fe.lock:
@@ -892,7 +913,7 @@ class Handler(BaseHTTPRequestHandler):
         slow = method == "tools/call" and isinstance(msg.get("params"), dict) and msg["params"].get("name") == "sleep"
         if slow:
             return self.stream_slow(c, srv, rid)
-        self.send_messages(c.gather(0.3), rid)
+        self.send_messages(c.gather(0.3), rid, legacy=True)
 
 
 class _Server(ThreadingHTTPServer):

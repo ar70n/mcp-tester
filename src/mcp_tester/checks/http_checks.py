@@ -237,6 +237,56 @@ def method_not_found_404(ctx: CheckContext) -> None:
            ref=refs.HTTP_METHOD_NOT_FOUND)
 
 
+REMOVED_2026_METHODS = ("initialize", "ping", "logging/setLevel", "resources/subscribe", "resources/unsubscribe")
+
+
+@check("http.removed-methods-404", "Methods removed by 2026-07-28 (initialize, ping, ...) get 404 + -32601",
+       section=refs.HTTP_METHOD_NOT_FOUND.section, url=refs.HTTP_METHOD_NOT_FOUND.url, level="MUST",
+       severity=Severity.MUST, eras=M, transports=H, requirement=refs.HTTP_METHOD_NOT_FOUND.requirement)
+def removed_methods_404(ctx: CheckContext) -> None:
+    """``initialize``, ``ping``, ``logging/setLevel`` and
+    ``resources/(un)subscribe`` are not 2026-07-28 methods: sent as modern
+    requests (valid headers and ``_meta``) they are unimplemented methods,
+    404 + -32601. A dual-era server may instead answer ``initialize`` as a
+    legacy handshake (an InitializeResult), which is accepted. (MCPJam's
+    conformance suite has the same check.)"""
+    conn = ctx.connect()
+    conn.liveness()
+    wrong = []
+    for method in REMOVED_2026_METHODS:
+        ex = xpost(ctx, conn, modern_body(conn, method), what=f"a 2026-07-28 {method} request")
+        if ex is None:
+            if not conn.status().alive:
+                return
+            continue
+        code = ex.jsonrpc_error_code()
+        if ex.status == 404 and code == spec.METHOD_NOT_FOUND:
+            continue
+        if method == "initialize" and ex.status == 200 and _initialize_result(ex):
+            continue
+        wrong.append((method, ex))
+    if wrong:
+        method, ex = wrong[0]
+        listed = "; ".join(f"{m}: HTTP {e.status}" + (f" (JSON-RPC error {e.jsonrpc_error_code()})"
+                                                       if e.jsonrpc_error_code() is not None else "")
+                           for m, e in wrong)
+        ctx.fail(f"Methods removed by 2026-07-28, sent as modern requests, are not answered 404 + -32601: "
+                 f"{listed}.", conn=conn, spec=refs.HTTP_METHOD_NOT_FOUND,
+                 expected="HTTP 404 with JSON-RPC error -32601", observed=ex.summary(400))
+
+
+def _initialize_result(ex: HttpExchange) -> bool:
+    for raw in ex.messages:
+        try:
+            m = json.loads(raw)
+        except ValueError:
+            continue
+        r = m.get("result") if isinstance(m, dict) else None
+        if isinstance(r, dict) and isinstance(r.get("protocolVersion"), str):
+            return True
+    return False
+
+
 @check("http.old-traffic", "A modern-only server answers GET/DELETE with 405 and ignores Mcp-Session-Id",
        section=refs.HTTP_OLD_TRAFFIC.section, url=refs.HTTP_OLD_TRAFFIC.url, level="SHOULD", severity=Severity.SHOULD,
        eras=M, transports=H, requirement=refs.HTTP_OLD_TRAFFIC.requirement)
