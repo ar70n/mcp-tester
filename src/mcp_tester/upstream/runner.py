@@ -246,6 +246,13 @@ class UpstreamConfig:
     hang_timeout: float = 90.0
     memory: str = "1g"
     extra_docker: list[str] = field(default_factory=list)
+    # Streamable HTTP instead of stdio: the server listens on http_port inside
+    # its container (PORT/HOST are exported) and is reached on the internal
+    # network. Header values may contain {secret} (the API key canary), for
+    # servers that take the key per request (e.g. Authorization: Bearer).
+    http_port: int | None = None
+    http_path: str = "/mcp"
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 def _target(cfg: UpstreamConfig, ca: Path, idx: int) -> tuple[Target, str]:
@@ -259,10 +266,18 @@ def _target(cfg: UpstreamConfig, ca: Path, idx: int) -> tuple[Target, str]:
     opts = DockerOptions(image=cfg.image, network="internal", memory=cfg.memory, name=name,
                          extra=["-v", f"{ca}:{CA_IN_CONTAINER}:ro", *cfg.extra_docker])
     inner = StdioConfig(command=cfg.command, env=env)
+    secrets = [("api key", cfg.secret)] if cfg.secret else []
+    if cfg.http_port:
+        from ..transport.docker import attach_http, dockerize
+        from ..transport.http import HttpConfig
+        sc = dockerize(inner, opts, http=True)
+        headers = {k: v.replace("{secret}", cfg.secret or "") for k, v in cfg.headers.items()}
+        http = HttpConfig(url="", server=sc, port=cfg.http_port, extra_headers=headers)
+        attach_http(http, sc, cfg.http_port, cfg.http_path)
+        return Target(None, timeout=20.0, startup_timeout=60.0, http=http, secrets=secrets), name
     argv = docker_argv(run_args(inner, opts, interactive=True))
     sc = StdioConfig(command=argv, env={}, nice=None, memory_max=None, inherit_env=False,
                      display=f"[docker {cfg.image}, internal network + fake API] {shlex_join(cfg.command)}")
-    secrets = [("api key", cfg.secret)] if cfg.secret else []
     return Target(sc, timeout=20.0, startup_timeout=60.0, secrets=secrets), name
 
 
@@ -331,6 +346,9 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
         upstream = api.requests()
         if conn is not None:
             conn.close()
+        if target.http is not None:
+            from ..transport.http import stop_server
+            stop_server(target.http)
         docker_kill(name)
     if not alive and not any(p[0] == "harness" for p in problems):
         problems.append(("crash", f"server not answering ping after the calls ({status})"))

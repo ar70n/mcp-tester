@@ -256,10 +256,19 @@ def cmd_upstream(a) -> int:
         secret = a.secret_prefix + "MCPTCANARY" + _secrets.token_hex(12)
         env[a.secret_env] = secret
     tool_args = json.loads(Path(a.tool_args).read_text("utf-8")) if a.tool_args else {}
+    headers = {}
+    for h in a.header:
+        hname, sep, value = h.partition(":")
+        if not sep:
+            raise SystemExit(f"--header expects 'NAME: VALUE', got {h!r}")
+        headers[hname.strip()] = value.strip()
+    if secret is None and any("{secret}" in v for v in headers.values()):
+        secret = a.secret_prefix + "MCPTCANARY" + _secrets.token_hex(12)
     cfg = UpstreamConfig(image=a.image, command=shlex.split(a.cmd), profile=a.profile, env=env, secret=secret,
                          hosts=list(a.host), base_url_env=dict(a.base_url_env), scenarios=a.scenario or None,
                          tools=a.tool or None, exclude_tools=list(a.exclude_tool), tool_args=tool_args,
-                         hang_timeout=a.hang_timeout, memory=a.docker_memory, extra_docker=list(a.docker_arg))
+                         hang_timeout=a.hang_timeout, memory=a.docker_memory, extra_docker=list(a.docker_arg),
+                         http_port=a.http_port, http_path=a.path, headers=headers)
     try:
         results = run_all(cfg, Path(a.out))
     finally:
@@ -331,6 +340,12 @@ def main(argv: list[str] | None = None) -> int:
                     "(default 90)")
     up.add_argument("--docker-memory", default="1g")
     up.add_argument("--docker-arg", action="append", default=[])
+    up.add_argument("--http-port", type=int, metavar="PORT",
+                    help="Streamable HTTP mode: the server listens on PORT inside its container (PORT/HOST exported)")
+    up.add_argument("--path", default="/mcp", help="HTTP mode: endpoint path (default /mcp)")
+    up.add_argument("--header", action="append", default=[], metavar="'NAME: VALUE'",
+                    help="HTTP mode: header sent on every request; {secret} in the value is replaced by the API "
+                         "key canary (e.g. 'Authorization: Bearer {secret}')")
     up.add_argument("--out", default="mcp-tester-upstream")
     up.set_defaults(func=cmd_upstream)
 

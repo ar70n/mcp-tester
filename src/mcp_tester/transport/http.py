@@ -357,6 +357,13 @@ def server_for(config: HttpConfig) -> HttpServerProcess | None:
     return srv
 
 
+def stop_server(config: HttpConfig) -> None:
+    """Stop (and forget) the process of one config, e.g. a fresh server per scenario."""
+    srv = _SERVERS.pop(id(config), None)
+    if srv is not None:
+        srv.stop()
+
+
 def stop_all_servers() -> None:
     for srv in list(_SERVERS.values()):
         srv.stop()
