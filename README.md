@@ -121,6 +121,14 @@ checked for: crash, hang, a JSON-RPC error where the spec expects a tool error
 failures reported as success, unbounded output, and the key being sent to
 another host after a redirect.
 
+Profiles (`--profile tavily|exa|supabase|generic`) give plausible answers per
+endpoint so that the control scenario (`ok`) exercises the happy path; tools
+that need real arguments get them from `--tool-args FILE`
+(`{"tool": {"arg": value}}`). Servers that speak Streamable HTTP and take the
+key per request run with `--http-port PORT` (exported to the server as `PORT`)
+and `--header 'Authorization: Bearer {secret}'`, where `{secret}` becomes the
+canary; each scenario gets a fresh container.
+
 ## Architecture
 
 ```
