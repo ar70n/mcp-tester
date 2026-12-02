@@ -58,6 +58,7 @@ HTTP_CASES = {
     "http-legacy-no-delete": ("legacy", ["http.legacy-session"], {"http.legacy-session"}),
     "http-legacy-version-ignored": ("legacy", ["http.legacy-version-header"], {"http.legacy-version-header"}),
     "http-legacy-get-404": ("legacy", ["http.legacy-get"], {"http.legacy-get"}),
+    "http-cross-client-cancel": ("modern", ["cancel.cross-client"], {"cancel.cross-client"}),
 }
 
 # Generic (transport-independent) bugs, detected over HTTP too.

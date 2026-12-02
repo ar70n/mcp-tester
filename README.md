@@ -24,8 +24,12 @@ triggers it, a plain-shell one-liner and a `mcp-tester replay` command.
   invalid), plus arbitrary envelopes, notifications, raw lines, `_meta` values
   and cursors. Hypothesis shrinks every failure to a minimal case, which is then
   re-run on a fresh server process to confirm it.
+- **Concurrency and cancellation.** Interleaved and concurrent requests, slow
+  calls cancelled the way each transport and era defines it, and, over HTTP,
+  two independent clients: one client's `notifications/cancelled` must not
+  cancel the other's request (`cancel.cross-client`).
 
-Status: early (phase 1). stdio transport only; Streamable HTTP is next.
+Status: early. stdio and Streamable HTTP transports.
 
 ## Install
 

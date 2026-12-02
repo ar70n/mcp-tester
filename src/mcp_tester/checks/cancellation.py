@@ -116,6 +116,67 @@ def cancel_in_flight(ctx: CheckContext) -> None:
     ctx.check_alive_after(conn, "cancelling an in-flight request")
 
 
+@check("cancel.cross-client", "One client's notifications/cancelled does not cancel another client's request",
+       section=refs.CROSS_CLIENT_CANCELLATION.section, url=refs.CROSS_CLIENT_CANCELLATION.url, level="SHOULD",
+       severity=Severity.SHOULD, requires=("tools",), transports=("http",),
+       requirement=refs.CROSS_CLIENT_CANCELLATION.requirement)
+def cancel_cross_client(ctx: CheckContext) -> None:
+    """Two independent clients (connections, and sessions where the server
+    has them). Client A starts the slow tool; client B then POSTs a
+    notifications/cancelled naming A's request id. A must still get its
+    result. Request ids are per sender, and usually small integers, so a
+    server that keys in-flight requests by id alone (e.g. every request
+    without a session) lets any client cancel everyone else's work. When A
+    gets no result, the call is repeated without B as a control."""
+    slow = find_slow_tool(ctx)
+    if not slow:
+        ctx.skip("no slow tool found (use --slow-tool NAME:JSON_ARGS)")
+    name, args = slow
+    a, b = ctx.connect(), ctx.connect()
+    for conn in (a, b):
+        method, params = probe(conn)
+        if conn.request(method, params) is None:
+            ctx.diagnose_silence(conn, "a liveness probe")
+            return
+    wait = max(10.0, ctx.target.timeout)
+
+    def call_a(cancel_from_b: bool):
+        """A's slow call, with or without B's notification 0.5 s in.
+        Returns (request, response or None, seconds, finished before 0.5 s)."""
+        msg = a.build("tools/call", {"name": name, "arguments": args})
+        a.send(msg)
+        t_sent = time.monotonic()
+        a.client.collect(0.5)  # let the call start
+        if a.client.responses_for(msg["id"]):
+            return msg, a.client.responses_for(msg["id"])[0], time.monotonic() - t_sent, True
+        if cancel_from_b:
+            b.client.notify("notifications/cancelled",
+                            b.with_meta({"requestId": msg["id"], "reason": "mcp-tester: sent by another client"}))
+        r = a.wait(msg["id"], wait)
+        return msg, r, time.monotonic() - t_sent, False
+
+    msg, r, took, early = call_a(cancel_from_b=True)
+    if early:
+        ctx.note(f"the slow call finished within {took:.1f}s, before the other client's notification; inconclusive")
+        return
+    if r is not None and r.kind == "response":
+        return
+    _, ctrl, ctrl_took, _ = call_a(cancel_from_b=False)
+    if ctrl is None or ctrl.kind != "response":
+        ctx.note("without the other client's notification the slow call did not return a result either; "
+                 "inconclusive")
+        return
+    observed = (f"no answer within {wait:.0f}s" if r is None
+                else f"answered after {took:.1f}s with: {r.summary(300)}")
+    sids = {getattr(c.transport, "session_id", None) for c in (a, b)}
+    where = "its own connection and session" if len(sids) == 2 and None not in sids else "its own connection"
+    ctx.fail(f"A notifications/cancelled naming this client's request id {msg['id']!r}, sent by another client "
+             f"({where}) 0.5 s into the call, cancelled this client's call to {name!r}; without it the call "
+             f"returned a result after {ctrl_took:.1f}s.",
+             conn=a, expected="the call is unaffected and returns its result", observed=observed)
+    ctx.check_alive_after(a, "a cancellation sent by another client")
+
+
 @check("concurrency.no-head-of-line-blocking", "A slow request does not block unrelated requests",
        section=refs.STATELESS.section, url=refs.STATELESS.url, level="SHOULD", severity=Severity.SUSPICIOUS,
        requires=("tools",), requirement=refs.STATELESS.requirement)

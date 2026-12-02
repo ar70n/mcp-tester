@@ -84,8 +84,11 @@ BUGS = {
     "http-legacy-no-delete": "legacy: DELETE answers 200 but the session keeps working",
     "http-legacy-version-ignored": "legacy: ignores an unsupported MCP-Protocol-Version header",
     "http-legacy-get-404": "legacy: answers GET with 404",
+    "http-cross-client-cancel": "keys cancellations by request id alone, across sessions and requests: any client's notifications/cancelled cancels another client's request with that id",
 }
 STDIO_ONLY_BUGS = {"stdout-pollution", "split-read", "no-exit-on-eof"}
+# http-cross-client-cancel: cancellations shared by every session and request of the process.
+SHARED_CANCELLED: set = set()
 
 TOOLS = [
     {"name": "echo", "description": "Echo a message.",
@@ -247,6 +250,8 @@ class Server:
                 os._exit(5)
             if valid_id(target):
                 self.cancelled.add(json.dumps(target))
+                if "http-cross-client-cancel" in self.bugs:
+                    SHARED_CANCELLED.add(json.dumps(target))
 
     # -------------------------------------------------------------- dispatch
     def check_modern_meta(self, params) -> None:
@@ -412,7 +417,9 @@ class Server:
             self.inflight.add(rid)
             end = time.monotonic() + seconds
             while time.monotonic() < end:
-                if key in self.cancelled and "ignore-cancel" not in self.bugs:
+                shared = "http-cross-client-cancel" in self.bugs and key in SHARED_CANCELLED
+                if (key in self.cancelled or shared) and "ignore-cancel" not in self.bugs:
+                    SHARED_CANCELLED.discard(key)
                     self.inflight.discard(rid)
                     return  # cancelled: send nothing more for this request
                 time.sleep(0.05)

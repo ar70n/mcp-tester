@@ -93,6 +93,12 @@ CANCELLATION = SpecRef("2026-07-28 basic/patterns/cancellation#behavior-requirem
                        spec.url("basic/patterns/cancellation#behavior-requirements"), "SHOULD",
                        "Invalid cancellation notifications SHOULD be ignored (unknown request IDs, already "
                        "completed requests, malformed notifications).")
+CROSS_CLIENT_CANCELLATION = SpecRef(
+    "2026-07-28 basic/patterns/cancellation#behavior-requirements",
+    spec.url("basic/patterns/cancellation#behavior-requirements"), "SHOULD",
+    "Cancellation notifications MUST only reference requests that were previously issued by the client; servers "
+    "MAY ignore cancellation notifications if the referenced request is unknown [so one client's notification "
+    "names no request of another client, and must not cancel it].")
 STDIO_CANCELLATION = SpecRef("2026-07-28 basic/transports/stdio#cancellation",
                              spec.url("basic/transports/stdio#cancellation"), "MUST NOT",
                              "Servers SHOULD stop work on a cancelled request as soon as practical and MUST NOT "
