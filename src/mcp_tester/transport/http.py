@@ -113,6 +113,9 @@ class HttpExchange:
     t_headers: float | None = None
     t_done: float | None = None
     cancelled: bool = False
+    # The client sent notifications/cancelled for this request: the server
+    # SHOULD then not answer it, so an answer without a response is fine.
+    cancel_notified: bool = False
     done: threading.Event = field(default_factory=threading.Event)
 
     def header(self, name: str) -> str | None:
@@ -539,6 +542,10 @@ class HttpTransport(Transport):
                 if v is not None:
                     hdrs.append((k, v))
         ex = HttpExchange(next(self._seq), method, self.url, hdrs, data, time.monotonic(), kind, mid, mname)
+        if kind == "notification" and mname == "notifications/cancelled" and isinstance(obj.get("params"), dict):
+            target = self.exchange_for(obj["params"].get("requestId"))
+            if target is not None:
+                target.cancel_notified = True
         with self._lock:
             self.exchanges.append(ex)
         if record:
@@ -719,7 +726,7 @@ class HttpTransport(Transport):
                         and type(obj.get("id")) is type(ex.msg_id) and ("result" in obj or "error" in obj):
                     carried = True
             if not carried:
-                if 200 <= ex.status < 300:
+                if 200 <= ex.status < 300 and not ex.cancel_notified:
                     self._anomaly("http-no-response", f"HTTP {ex.status} for request id {ex.msg_id!r} "
                                   f"({ex.msg_method}) carried no JSON-RPC response for it", excerpt)
                 self._inbox.put(TransportEvent("no-response", ex.msg_id, ex))
