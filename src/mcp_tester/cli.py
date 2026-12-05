@@ -3,6 +3,7 @@
     mcp-tester run --stdio "<command>" [options]
     mcp-tester run --http http://127.0.0.1:3000/mcp [options]
     mcp-tester run --http-cmd "<command that starts an HTTP server>" [--port N] [options]
+    mcp-tester run --stdio|--http-cmd "<intermediary command with {spy} or {spy_url}>" [--spy-era E] [options]
     mcp-tester replay <repro.json> [--stdio "<command>" | --http URL | --http-cmd CMD]
     mcp-tester list-checks [--markdown]
     mcp-tester upstream --image IMG --cmd "<command>" --profile P --host api.vendor.com [options]
@@ -73,9 +74,37 @@ def _target_args(p: argparse.ArgumentParser, required: bool = True) -> None:
     p.add_argument("--memory-max", default="1G",
                    help="memory cap per server process via systemd-run (e.g. 512M; 'none' to disable)")
     p.add_argument("--nice", type=int, default=10, help="nice level for the server (default 10)")
+    p.add_argument("--spy-era", choices=["dual", "modern", "legacy"], default="dual",
+                   help="intermediary testing: protocol era(s) the spy server behind the intermediary speaks "
+                        "(default dual). The spy is put behind the target when its command (or an --env value) "
+                        "contains {spy} (a shell command that starts the spy over stdio), {spy_url} (the "
+                        "Streamable HTTP endpoint of a spy the tester starts) or {spy_log} (its event log)")
+
+
+def _spy_for(a):
+    """A spy backend when the target command names one (intermediary testing)."""
+    from .intermediary.spy import SpyBackend, uses_spy
+
+    command = a.stdio or a.http_cmd
+    if not uses_spy(command, *(v for _, v in a.env)):
+        return None
+    if getattr(a, "docker", None):
+        raise SystemExit("{spy}/{spy_url} cannot be combined with --docker yet: run the intermediary without "
+                         "--docker (it only talks to the local spy) or isolate it yourself")
+    return SpyBackend(era=a.spy_era)
 
 
 def _make_target(a):
+    a.spy = _spy_for(a)
+    try:
+        return _build_target(a)
+    except BaseException:
+        if a.spy is not None:
+            a.spy.stop()  # e.g. an invalid option after the HTTP spy was started
+        raise
+
+
+def _build_target(a):
     from .client.session import Target
     from .transport.http import HttpConfig
     from .transport.stdio import StdioConfig
@@ -89,8 +118,14 @@ def _make_target(a):
     command = a.stdio or a.http_cmd
     cfg = None
     if command:
-        cfg = StdioConfig(command=command, cwd=a.cwd, env=dict(a.env), nice=a.nice, memory_max=memory_max,
-                          inherit_env=a.inherit_env)
+        env = dict(a.env)
+        display = None
+        if a.spy is not None:
+            display = command  # reports and reproducers keep the placeholders; replay fills them again
+            command = a.spy.substitute(command)
+            env = {k: a.spy.substitute(v) for k, v in env.items()}
+        cfg = StdioConfig(command=command, cwd=a.cwd, env=env, nice=a.nice, memory_max=memory_max,
+                          inherit_env=a.inherit_env, display=display)
     if getattr(a, "docker", None) and cfg is not None:
         from .transport.docker import DockerOptions, dockerize
         opts = DockerOptions(image=a.docker, network="none" if a.stdio else "internal", memory=a.docker_memory,
@@ -129,17 +164,28 @@ def cmd_run(a) -> int:
     from .transport.http import stop_all_servers
 
     target = _make_target(a)
+    if a.spy is not None and not a.checks:
+        # The spy is deliberately lenient (it must take whatever an intermediary forwards, to observe it), so
+        # the conformance checks would judge the spy rather than the intermediary: opt in with --checks.
+        a.checks = ["cancel.through-intermediary*"]
+        if not a.quiet:
+            print("[mcp-tester] spy server behind the target: running the intermediary checks "
+                  "(cancel.through-intermediary*); use --checks to choose others", file=sys.stderr)
     config = RunConfig(exclude_tools=a.exclude_tool, slow_tool=a.slow_tool, large_message_mb=a.large_message_mb,
-                       public_server=a.public_server)
+                       public_server=a.public_server, spy=a.spy)
     try:
         report = run(target, config, era=a.era, checks=a.checks, skip=a.skip, fuzz=not a.no_fuzz,
                      fuzz_examples=a.fuzz_examples, fuzz_seed=a.seed, fuzz_targets=a.fuzz_target, quiet=a.quiet)
     finally:
         stop_all_servers()
+        if a.spy is not None:
+            a.spy.stop()
         if a.docker:
             from .transport.docker import cleanup_run
             cleanup_run()
     report.options["docker"] = a.docker
+    if a.spy is not None:
+        report.options["spy"] = a.spy.describe()
     jp, mp = write_report(report, a.out)
     c = report.counts()
     print(f"findings: crash={c['crash']} must={c['must']} should={c['should']} suspicious={c['suspicious']}")
@@ -179,6 +225,8 @@ def cmd_replay(a) -> int:
         out = replay(repro, target, wait_after=a.wait)
     finally:
         stop_all_servers()
+        if a.spy is not None:
+            a.spy.stop()
         if a.docker:
             from .transport.docker import cleanup_run
             cleanup_run()

@@ -28,6 +28,10 @@ triggers it, a plain-shell one-liner and a `mcp-tester replay` command.
   calls cancelled the way each transport and era defines it, and, over HTTP,
   two independent clients: one client's `notifications/cancelled` must not
   cancel the other's request (`cancel.cross-client`).
+- **Intermediaries.** Proxies, bridges and gateways are tested with the
+  tester's own spy server behind them, to check that a cancellation really
+  reaches the server behind, with the id that server knows
+  (`cancel.through-intermediary`).
 
 Status: early. stdio and Streamable HTTP transports.
 
@@ -133,11 +137,68 @@ key per request run with `--http-port PORT` (exported to the server as `PORT`)
 and `--header 'Authorization: Bearer {secret}'`, where `{secret}` becomes the
 canary; each scenario gets a fresh container.
 
+## Testing intermediaries (proxies, bridges, gateways)
+
+Pointed at a proxy, a client only sees the proxy. When the client cancels a
+call, it stops getting messages for it whether or not the proxy told the
+server behind it, so the classic proxy bug (the client thinks it cancelled,
+the server keeps working) is invisible from the client side. To see the other
+side, the tester puts its own **spy server** behind the intermediary: name it
+in the command that starts the intermediary and the tester fills it in.
+
+| Placeholder | Becomes |
+|---|---|
+| `{spy}` | a shell command that starts the spy over stdio (quote it where the intermediary takes the command as one argument) |
+| `{spy_url}` | the Streamable HTTP endpoint of a spy the tester starts |
+| `{spy_log}` | the spy's event log (one JSON line per event) |
+| `{spy_image}` | a Docker image that runs the spy over stdio and logs to `/mcpt-spy/spy.jsonl` (built on first use from `python:3.13-slim`) |
+
+```sh
+# stdio -> Streamable HTTP gateway, spy as its stdio child
+mcp-tester run --http-cmd "npx -y supergateway --stdio '{spy}' --outputTransport streamableHttp --stateful --port {port}" \
+  --checks 'cancel.through-intermediary*' --no-fuzz
+# stdio bridge to a remote Streamable HTTP server
+mcp-tester run --stdio "npx -y mcp-remote {spy_url} --allow-http --transport http-only --protocol auto" \
+  --checks 'cancel.through-intermediary*' --no-fuzz
+# a gateway that runs its backend as a container: the spy as an image, its log mounted
+mcp-tester run --http-cmd "thv run --foreground --transport stdio --proxy-port {port} --name spy --network none \
+  --isolate-network=false --permission-profile none --image-verification disabled \
+  --volume {spy_log}:/mcpt-spy/spy.jsonl {spy_image}" --checks 'cancel.through-intermediary*' --no-fuzz
+```
+
+The spy (`intermediary/spy_server.py`, standard library only) speaks stdio and
+Streamable HTTP, 2025-11-25 and 2026-07-28 (`--spy-era dual|modern|legacy`,
+default both), and has a `slow` tool that stops only when it is cancelled the
+way the spec defines for the transport and era the call arrived on:
+`notifications/cancelled` naming the id *the spy* received (stdio, 2025-11-25
+HTTP), or the call's response stream being closed (2026-07-28 HTTP). It logs
+every request, every cancellation it gets (and why it ignored the ones that
+are not cancellations there: an unknown id, a closed stream in a 2025-11-25
+session, a POSTed notification under 2026-07-28 HTTP) and how each call ended.
+
+`cancel.through-intermediary` calls `slow` through the intermediary, cancels
+it the way the client's transport and era define, and reads the spy's log:
+the backend must get a cancellation for the id *it* knows (proxies rewrite
+ids) and stop. A failure says what reached the backend, if anything: the
+client's id forwarded untranslated (MUST: it names a request never issued to
+the backend), a notification POSTed to a 2026-07-28 backend instead of closing
+the stream, a 2025-11-25 stream closed without a notification, or nothing at
+all. When the backend kept working, the same call is made directly to the spy
+as a control, so a finding always points at the intermediary.
+`cancel.through-intermediary.close-then-cancel` (2025-11-25 HTTP front) does
+the same for clients that close the call's stream before cancelling it (the
+Go SDK does), which proxies that forget a call when its stream closes get
+wrong. With a spy behind the target, `run` runs these checks unless `--checks`
+says otherwise: the spy is strict about cancellation but deliberately lenient
+about everything else (it has to take whatever the intermediary forwards), so
+the conformance checks would judge the spy rather than the intermediary.
+
 ## Architecture
 
 ```
 src/mcp_tester/
   upstream/    fake vendor API (fakeapi.py, stdlib only) and the fault-injection runner
+  intermediary/ spy server (spy_server.py, stdlib only) put behind proxies under test
   transport/   raw message transport: stdio, Streamable HTTP, Docker isolation
   client/      raw JSON-RPC client with passive anomaly detection; MCP session (era-aware)
   checks/      registry of checks with spec metadata (id, section, level, severity)
@@ -147,6 +208,7 @@ src/mcp_tester/
   cli.py
 tests/
   mock_server/buggy_server.py   MCP server with ~30 switchable, deliberate bugs
+  mock_server/fake_proxy.py     MCP proxy with switchable cancellation bugs (intermediary checks)
 ```
 
 The test-suite runs the tester against the mock server: without bugs it must

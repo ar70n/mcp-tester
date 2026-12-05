@@ -99,6 +99,28 @@ CROSS_CLIENT_CANCELLATION = SpecRef(
     "Cancellation notifications MUST only reference requests that were previously issued by the client; servers "
     "MAY ignore cancellation notifications if the referenced request is unknown [so one client's notification "
     "names no request of another client, and must not cancel it].")
+INTERMEDIARY_CANCELLATION = SpecRef(
+    "2026-07-28 basic/patterns/cancellation#behavior-requirements (+ #transport-specific-cancellation)",
+    spec.url("basic/patterns/cancellation#behavior-requirements"), "SHOULD",
+    "Servers receiving cancellation notifications SHOULD: stop processing the cancelled request; free associated "
+    "resources. [An intermediary stops processing by cancelling the request it made on the client's behalf, the way "
+    "the backend's transport defines it:] stdio: the client MUST send a notifications/cancelled notification "
+    "referencing the request ID. Streamable HTTP: closing the SSE response stream is the cancellation signal.")
+CANCEL_REFERENCES_ISSUED = SpecRef(
+    "2026-07-28 basic/patterns/cancellation#behavior-requirements",
+    spec.url("basic/patterns/cancellation#behavior-requirements"), "MUST",
+    "Cancellation notifications MUST only reference requests that: were previously issued by the client; are "
+    "believed to still be in-progress. (2025-11-25: 'previously issued in the same direction'.) [A proxy that "
+    "forwards the client's notification unchanged names an id it never issued to the backend.]")
+HTTP_CANCEL_BY_CLOSING = SpecRef(
+    "2026-07-28 basic/patterns/cancellation#transport-specific-cancellation",
+    spec.url("basic/patterns/cancellation#transport-specific-cancellation"), "SHOULD",
+    "Streamable HTTP: Closing the SSE response stream is the cancellation signal. The server MUST treat a client "
+    "disconnect as cancellation of that request. No notifications/cancelled message is required or expected.")
+LEGACY_HTTP_CANCEL = SpecRef(
+    "2025-11-25 basic/transports#sending-messages-to-the-server", spec.legacy_url("basic/transports"), "SHOULD",
+    "Disconnection SHOULD NOT be interpreted as the client cancelling its request. To cancel, the client SHOULD "
+    "explicitly send an MCP CancelledNotification.")
 STDIO_CANCELLATION = SpecRef("2026-07-28 basic/transports/stdio#cancellation",
                              spec.url("basic/transports/stdio#cancellation"), "MUST NOT",
                              "Servers SHOULD stop work on a cancelled request as soon as practical and MUST NOT "

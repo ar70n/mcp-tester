@@ -15,7 +15,7 @@ from __future__ import annotations
 import time
 import traceback
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 from ..client.jsonrpc import Message, error_object_problems
 from ..client.session import Connection, ServerProfile, Target
@@ -68,6 +68,9 @@ class RunConfig:
     large_message_mb: float = 4.0
     deep_nesting: int = 100_000
     public_server: bool = False  # auth-gated public deployment: Origin validation is advisory, not required
+    # The target is an intermediary with the tester's spy server behind it
+    # (mcp_tester.intermediary.spy.SpyBackend), for the cancel.through-intermediary checks.
+    spy: Any = None
 
 
 class CheckContext:
