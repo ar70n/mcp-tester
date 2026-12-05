@@ -184,7 +184,9 @@ client's id forwarded untranslated (MUST: it names a request never issued to
 the backend), a notification POSTed to a 2026-07-28 backend instead of closing
 the stream, a 2025-11-25 stream closed without a notification, or nothing at
 all. When the backend kept working, the same call is made directly to the spy
-as a control, so a finding always points at the intermediary.
+as a control, so a finding always points at the intermediary. The cancelled
+call's client id is offset far above the small counters proxies number their
+own backend requests with, so an untranslated id cannot pass by coincidence.
 `cancel.through-intermediary.close-then-cancel` (2025-11-25 HTTP front) does
 the same for clients that close the call's stream before cancelling it (the
 Go SDK does), which proxies that forget a call when its stream closes get
@@ -192,6 +194,10 @@ wrong. With a spy behind the target, `run` runs these checks unless `--checks`
 says otherwise: the spy is strict about cancellation but deliberately lenient
 about everything else (it has to take whatever the intermediary forwards), so
 the conformance checks would judge the spy rather than the intermediary.
+Era bridges are exercised with a single-era spy: `--spy-era modern` behind a
+proxy that turns 2025-11-25 clients into 2026-07-28 requests, adding the
+checks for what the bridge itself must answer in the client's era (e.g.
+`--checks 'cancel.through-intermediary*' legacy.ping`).
 
 ## Architecture
 

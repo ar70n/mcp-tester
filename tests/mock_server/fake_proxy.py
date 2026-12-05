@@ -3,11 +3,12 @@
 for the cancel.through-intermediary checks (as buggy_server.py is for the
 others).
 
-    python fake_proxy.py --front stdio|http [--port N] (--back-cmd CMD | --back-url URL) [--bugs b1,b2]
+    python fake_proxy.py --front stdio|http [--port N] (--back-cmd CMD | --back-url URL) [--bugs b1,b2] [--int-ids]
 
 It passes messages through in whatever era the client speaks (2025-11-25 or
-2026-07-28), giving every request its own backend id (``fp-N``) and mapping
-responses back, like real proxies do. Without bugs it cancels correctly: a
+2026-07-28), giving every request its own backend id (``fp-N``, or 1, 2, 3...
+with ``--int-ids``, as many real proxies number them) and mapping responses
+back, like real proxies do. Without bugs it cancels correctly: a
 client cancellation (notifications/cancelled on stdio and 2025-11-25 HTTP, a
 closed response stream on 2026-07-28 HTTP) becomes a cancellation of the
 backend call in the form the backend's transport expects (notifications/
@@ -46,6 +47,8 @@ BUGS = {
     "kill-backend": "stdio backend: cancels by killing the backend process",
     "cancel-to-new-backend": "stdio backend: writes the (translated) cancellation to a new backend process, not to "
                              "the one running the call (a backend process per request, as stateless gateways do)",
+    "ping-error": "answers ping with an error, cancellations aside (a proxy that relays ping to a backend era "
+                  "without it)",
 }
 PV = "io.modelcontextprotocol/protocolVersion"
 
@@ -63,18 +66,18 @@ def key(i) -> str:
 class Call:
     """A client request forwarded to the backend."""
 
-    def __init__(self, front_id, back_id: str, modern: bool):
+    def __init__(self, front_id, back_id: str | int, modern: bool):
         self.front_id, self.back_id, self.modern = front_id, back_id, modern
         self.q: queue.Queue = queue.Queue()  # messages for the client (ids restored); None ends the call
         self.sock: socket.socket | None = None  # HTTP backend: the connection carrying the call
 
 
 class Proxy:
-    def __init__(self, bugs: set, back_cmd: str | None, back_url: str | None):
-        self.bugs, self.back_cmd, self.back_url = bugs, back_cmd, back_url
+    def __init__(self, bugs: set, back_cmd: str | None, back_url: str | None, int_ids: bool = False):
+        self.bugs, self.back_cmd, self.back_url, self.int_ids = bugs, back_cmd, back_url, int_ids
         self.ids = itertools.count(1)
         self.lock = threading.Lock()
-        self.calls: dict[str, Call] = {}  # back id -> call
+        self.calls: dict[str | int, Call] = {}  # back id -> call
         self.child: subprocess.Popen | None = None
         self.wlock = threading.Lock()
         self.back_session: str | None = None  # 2025-11-25 HTTP backend session
@@ -82,8 +85,13 @@ class Proxy:
 
     # ------------------------------------------------------------ backend
     def forward(self, msg: dict) -> Call:
-        back_id = f"fp-{next(self.ids)}"
+        n = next(self.ids)
+        back_id = n if self.int_ids else f"fp-{n}"
         call = Call(msg["id"], back_id, is_modern(msg))
+        if msg.get("method") == "ping" and "ping-error" in self.bugs:
+            call.q.put({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "Method not found"}})
+            call.q.put(None)
+            return call
         with self.lock:
             self.calls[back_id] = call
         out = dict(msg, id=back_id)
@@ -104,7 +112,7 @@ class Proxy:
         if not isinstance(obj, dict) or not ("result" in obj or "error" in obj):
             return
         with self.lock:
-            call = self.calls.pop(obj.get("id"), None) if isinstance(obj.get("id"), str) else None
+            call = self.calls.pop(obj.get("id"), None) if type(obj.get("id")) in (str, int) else None
         if call is not None:
             call.q.put(dict(obj, id=call.front_id))
             call.q.put(None)
@@ -356,11 +364,12 @@ def main() -> None:
     ap.add_argument("--back-cmd")
     ap.add_argument("--back-url")
     ap.add_argument("--bugs", default="")
+    ap.add_argument("--int-ids", action="store_true", help="number backend requests 1, 2, 3... instead of fp-N")
     a = ap.parse_args()
     bugs = {b for b in a.bugs.split(",") if b}
     if bugs - set(BUGS) or not (a.back_cmd or a.back_url):
         sys.exit(f"unknown bugs {bugs - set(BUGS)} or no backend")
-    proxy = Proxy(bugs, a.back_cmd, a.back_url)
+    proxy = Proxy(bugs, a.back_cmd, a.back_url, a.int_ids)
     if a.front == "stdio":
         return serve_stdio(proxy)
     httpd = _Server(("127.0.0.1", a.port), Front)

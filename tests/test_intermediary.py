@@ -33,17 +33,19 @@ def shorter_calls(monkeypatch):
     monkeypatch.setattr(inter, "SLOW_SECONDS", 4.0)
 
 
-def proxy_command(front: str, back: str, bugs=()) -> str:
+def proxy_command(front: str, back: str, bugs=(), int_ids=False) -> str:
     cmd = [sys.executable, "-I", str(PROXY), "--front", front]
     cmd += ["--back-cmd", "{spy}"] if back == "stdio" else ["--back-url", "{spy_url}"]
     if bugs:
         cmd += ["--bugs", ",".join(bugs)]
+    if int_ids:
+        cmd += ["--int-ids"]
     return shlex.join(cmd)  # '{spy}' ends up quoted: one argument once filled in
 
 
-def run_proxy(front="stdio", back="stdio", bugs=(), era="auto", checks=CHECKS, spy_era="dual"):
+def run_proxy(front="stdio", back="stdio", bugs=(), era="auto", checks=CHECKS, spy_era="dual", int_ids=False):
     spy = SpyBackend(era=spy_era)
-    cmd = spy.substitute(proxy_command(front, back, bugs))
+    cmd = spy.substitute(proxy_command(front, back, bugs, int_ids))
     if front == "stdio":
         target = Target(StdioConfig(command=cmd, nice=None, memory_max=None), timeout=3.0, startup_timeout=10.0,
                         quiet_period=0.3)
@@ -181,6 +183,34 @@ def test_proxy_bug_is_detected(case):
     assert f.severity is severity and words in f.message, f.message
     assert "Control without the intermediary" in f.message and "stopped" in f.message
     assert f.reproducer is not None and f.reproducer.sent
+
+
+@pytest.mark.parametrize("era", ["modern", "legacy"])
+def test_untranslated_cancel_is_caught_when_the_proxy_numbers_backend_requests_from_1(era):
+    """A proxy that numbers its backend requests 1, 2, 3... per connection
+    (as FastMCP does) can give the cancelled call the same number the client
+    gave it; a client id from the client's own small counter would then make an
+    untranslated cancellation look correct. The check's call id must not
+    collide with an intermediary's counter."""
+    report = run_proxy("stdio", "stdio", bugs=["untranslated-cancel"], era=era, int_ids=True)
+    r = results(report)[era]
+    assert r.status is Status.FAIL, (r.notes, r.findings)
+    (f,) = r.findings
+    assert f.severity is Severity.MUST and "the client's own id, not translated" in f.message, f.message
+
+
+def test_correct_proxy_numbering_backend_requests_from_1_passes():
+    report = run_proxy("stdio", "stdio", int_ids=True, era="legacy")
+    r = results(report)["legacy"]
+    assert r.status is Status.PASS, (r.notes, [f.message for f in r.findings])
+
+
+def test_a_probe_error_present_before_cancelling_is_not_blamed_on_the_cancellation():
+    report = run_proxy("http", "stdio", bugs=["ping-error"], era="legacy")
+    for check_id in CHECKS[0][:-1], "cancel.through-intermediary.close-then-cancel":
+        r = results(report, check_id)["legacy"]
+        assert r.status is Status.PASS, (check_id, r.notes, [f.message for f in r.findings])
+        assert any("even before any cancellation" in n for n in r.notes), r.notes
 
 
 def test_forget_on_close_only_breaks_close_then_cancel():

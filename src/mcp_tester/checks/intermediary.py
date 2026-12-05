@@ -34,6 +34,11 @@ SLOW_SECONDS = 8.0  # how long the spy's call works unless cancelled
 CANCEL_AFTER = 0.5  # seconds between the backend starting the call and the client cancelling it
 CLOSE_TO_CANCEL = 0.3  # close-then-cancel: delay between closing the stream and the notification
 QUIET_STOP = 3.0  # no sign of life from the backend call for this long after the cancellation: it was stopped
+# The cancelled call's id is offset far above the small counters proxies number
+# their own backend requests with (1, 2, 3... per connection, e.g. FastMCP):
+# with the client's own small id, the backend could know the call by the very
+# same number, and a cancellation forwarded untranslated would look correct.
+CALL_ID_BASE = 900_000
 
 
 @dataclass
@@ -86,7 +91,10 @@ def run_attempt(conn: Connection, spy, tool: str, cancel: Callable[[Connection, 
     the spy has started it, cancel it with ``cancel`` and follow the call in
     the spy's log until it ends."""
     tag = f"mcpt-{uuid.uuid4().hex[:12]}"
-    msg = conn.build("tools/call", {"name": tool, "arguments": {"seconds": SLOW_SECONDS, "tag": tag}})
+    rid = conn.client.next_id()
+    if isinstance(rid, int):
+        rid += CALL_ID_BASE
+    msg = conn.build("tools/call", {"name": tool, "arguments": {"seconds": SLOW_SECONDS, "tag": tag}}, id=rid)
     a = Attempt(tag, msg["id"], cancel_desc)
     conn.send(msg)
     # 1. The call reaches the backend (an intermediary may start it lazily).
@@ -218,6 +226,16 @@ def _diagnose(a: Attempt) -> tuple[str, Severity, SpecRef]:
             f"call it knows as {bid!r}; it kept working.", Severity.SHOULD, refs.INTERMEDIARY_CANCELLATION)
 
 
+def _alive_after(ctx: CheckContext, conn: Connection, probe_ok: bool) -> bool:
+    """After the cancellation the intermediary must still answer. If the
+    liveness probe already got an error before anything was cancelled, that
+    error is not the cancellation's doing: then only silence or a dead
+    intermediary counts."""
+    if not probe_ok and conn.status().alive and conn.liveness()[1] is not None:
+        return True
+    return ctx.check_alive_after(conn, "cancelling a call through it")
+
+
 def _through(ctx: CheckContext, cancel: Callable[[Connection, Any], None] | None, desc: str | None) -> None:
     spy = ctx.config.spy
     if spy is None:
@@ -228,9 +246,14 @@ def _through(ctx: CheckContext, cancel: Callable[[Connection, Any], None] | None
         ctx.skip("the intermediary does not list the spy server's 'slow' tool")
     conn = ctx.connect()
     method, params = probe(conn)
-    if conn.request(method, params) is None:
+    r = conn.request(method, params)
+    if r is None:
         ctx.diagnose_silence(conn, "a liveness probe")
         return
+    probe_ok = r.kind == "response"
+    if not probe_ok:
+        ctx.note(f"the liveness probe ({method}) gets an error even before any cancellation ({r.summary(200)}); "
+                 f"not judged here, and afterwards only silence or a dead intermediary counts")
     wait_start = max(10.0, ctx.target.timeout)
     a = run_attempt(conn, spy, tool, cancel or _natural_cancel, desc or _natural_desc(conn), wait_start)
     if a.start is None:
@@ -248,10 +271,10 @@ def _through(ctx: CheckContext, cancel: Callable[[Connection, Any], None] | None
         how = "notifications/cancelled" if via.get("via") == "notification" else "a closed response stream"
         ctx.note(f"the backend ({a.backend}) knew the call as {bid!r} (client id {a.request_id!r}); the "
                  f"cancellation reached it as {how} and it stopped {when}")
-        ctx.check_alive_after(conn, "cancelling a call through it")
+        _alive_after(ctx, conn, probe_ok)
         return
     if a.outcome in ("terminated", "stopped"):
-        if not ctx.check_alive_after(conn, "cancelling a call through it"):
+        if not _alive_after(ctx, conn, probe_ok):
             return  # the intermediary itself went down (reported as such), taking the backend with it
         how = f"its process exited ({a.exit.get('why')})" if a.exit else "its process stopped (no more signs of life)"
         ctx.note(f"the backend ({a.backend}) did not get a cancellation for {bid!r}, but {how} {when}: the "
