@@ -24,7 +24,11 @@ then the requests the fake API saw. Properties checked per call:
   instead of an error;
 * ``unbounded``: a huge API response reached the tool result unclipped;
 * ``key-on-redirect``: after a cross-host redirect from the API, the key was
-  sent to the other host.
+  sent to the other host;
+* ``unbounded-pagination`` (scenario ``pagination-loop``): the API's next-page
+  pointer never advances and the server keeps following it (more than
+  ``PAGINATION_LIMIT`` requests to one path), i.e. requests and memory without
+  bound for a single tool call.
 """
 
 from __future__ import annotations
@@ -50,6 +54,7 @@ FAKEAPI_IMAGE = "python:3.13-slim"
 REDIRECT_HOST = fakeapi.REDIRECT_TARGET
 CA_IN_CONTAINER = "/mcpt-upstream/ca.pem"
 UNBOUNDED_LIMIT = 1024 * 1024  # bytes of tool output considered "bounded"
+PAGINATION_LIMIT = 50  # requests to one path in a scenario before pagination counts as unbounded
 STACK_RE = re.compile(r"(\n\s+at .+[:(]\d+:\d+\)?|node_modules/|/app/(dist|build|src)/|Traceback \(most recent)")
 
 
@@ -192,8 +197,9 @@ class ScenarioResult:
     def to_dict(self) -> dict:
         return {"scenario": self.scenario, "category": self.category, "expect": self.expect,
                 "alive_after": self.alive_after, "status_after": self.status_after,
+                "upstream_total": len(self.upstream),
                 "upstream_requests": [{k: (v if k != "body" else v[:2000]) for k, v in r.items()}
-                                      for r in self.upstream],
+                                      for r in self.upstream[:500]],
                 "problems": [{"kind": k, "detail": d} for k, d in self.problems],
                 "calls": [c.to_dict() for c in self.calls]}
 
@@ -365,10 +371,31 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
                                  f"API key sent to {REDIRECT_HOST} (in the {where}) after a cross-host "
                                  f"redirect: {r['method']} {r['path']}"))
                 break
+    if category == "pagination":
+        p = runaway_pagination(upstream)
+        if p:
+            problems.append(("unbounded-pagination", p))
     res = ScenarioResult(scenario, category, expect, calls, alive, status, upstream, problems)
     summary = " ".join(f"{c.tool}={c.outcome}{'!' if c.problems else ''}" for c in calls)
     log(f"[{scenario}] alive={alive} upstream={len(upstream)} {summary} {'; '.join(k for k, _ in problems)}")
     return res
+
+
+def runaway_pagination(upstream: list[dict], limit: int = PAGINATION_LIMIT) -> str | None:
+    """The path (query string aside) the server requested most often, if more
+    than ``limit`` times: under ``pagination-loop`` every list answer points
+    at itself, so a bounded client stops long before that."""
+    from collections import Counter
+    counts = Counter((r["method"], r["path"].split("?")[0]) for r in upstream)
+    if not counts:
+        return None
+    (method, path), n = counts.most_common(1)[0]
+    if n <= limit:
+        return None
+    first = next((r["t"] for r in upstream if r["path"].split("?")[0] == path), 0)
+    last = max((r["t"] for r in upstream if r["path"].split("?")[0] == path), default=first)
+    return (f"{n} requests to {method} {path} in {last - first:.1f}s, following a next-page pointer that "
+            f"never advances (no page cap or progress check)")
 
 
 def run_all(cfg: UpstreamConfig, out: Path, log=print) -> list[ScenarioResult]:
@@ -393,8 +420,8 @@ def run_all(cfg: UpstreamConfig, out: Path, log=print) -> list[ScenarioResult]:
 
 
 # ------------------------------------------------------------------ report
-SEVERITY = {"crash": 0, "hang": 1, "secret-leak": 1, "key-on-redirect": 2, "internals": 3, "protocol-error": 4,
-            "silent-failure": 5, "unbounded": 5, "invalid": 2, "harness": 9}
+SEVERITY = {"crash": 0, "hang": 1, "secret-leak": 1, "unbounded-pagination": 1, "key-on-redirect": 2, "internals": 3,
+            "protocol-error": 4, "silent-failure": 5, "unbounded": 5, "invalid": 2, "harness": 9}
 
 
 def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path) -> None:

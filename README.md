@@ -122,14 +122,18 @@ the Internet). `api.vendor.com` is a network alias of a second container
 running `upstream/fakeapi.py`, and the server trusts a throwaway CA through
 `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE`, so the hard-coded HTTPS URL works
 unchanged (`--base-url-env VAR=URL` is enough when the server has a base-URL
-setting). For each of 32 scenarios (malformed or huge bodies, odd status
-codes, echoed requests, redirects, stalls...) every tool is called once and
-checked for: crash, hang, a JSON-RPC error where the spec expects a tool error
-(`isError: true`), stack traces, the API key (a random canary) coming back,
-failures reported as success, unbounded output, and the key being sent to
-another host after a redirect.
+setting). For each of 33 scenarios (malformed or huge bodies, odd status
+codes, echoed requests, redirects, stalls, a next-page pointer that never
+advances...) every tool is called once and checked for: crash, hang, a
+JSON-RPC error where the spec expects a tool error (`isError: true`), stack
+traces, the API key (a random canary) coming back, failures reported as
+success, unbounded output, the key being sent to another host after a
+redirect, and (scenario `pagination-loop`, where the API ignores the page
+cursor and keeps pointing at the same page) a server that keeps following the
+pointer: more than 50 requests to one path is reported as
+`unbounded-pagination`.
 
-Profiles (`--profile tavily|exa|supabase|generic`) give plausible answers per
+Profiles (`--profile tavily|exa|supabase|neon|generic`) give plausible answers per
 endpoint so that the control scenario (`ok`) exercises the happy path; tools
 that need real arguments get them from `--tool-args FILE`
 (`{"tool": {"arg": value}}`). Servers that speak Streamable HTTP and take the

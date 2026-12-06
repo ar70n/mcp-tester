@@ -306,10 +306,20 @@ def discover_profile(target: Target, era: str = "auto") -> ServerProfile:
                         f"(supportedVersions={prof.modern_versions}); modern checks still use it")
             elif r is not None and r.kind == "error" and isinstance(r.error, dict) \
                     and r.error.get("code") in spec.MODERN_RECOGNIZED_ERRORS:
-                prof.modern = True
                 data = r.error.get("data") or {}
-                prof.modern_versions = list(data.get("supported") or []) if isinstance(data, dict) else []
-                prof.notes.append(f"server/discover answered with modern error {r.error.get('code')}")
+                supported = list(data.get("supported") or []) if isinstance(data, dict) else []
+                if r.error.get("code") == spec.UNSUPPORTED_PROTOCOL_VERSION and supported and all(
+                        isinstance(v, str) and v < spec.MODERN_VERSION for v in supported):
+                    # A modern-aware server that does not serve the modern era
+                    # (e.g. the C# SDK's Stateful HTTP mode): "the client retries
+                    # with a supported version" (basic/versioning), and every
+                    # supported version is a legacy one, i.e. initialize.
+                    prof.notes.append(f"server/discover refused {spec.MODERN_VERSION} with -32022, supported="
+                                      f"{supported}: only legacy versions, so the client retries with initialize")
+                else:
+                    prof.modern = True
+                    prof.modern_versions = supported
+                    prof.notes.append(f"server/discover answered with modern error {r.error.get('code')}")
             elif r is None:
                 prof.notes.append(f"server/discover probe: no response ({c.status().describe()}"
                                   f"{'; ' + c.transport.exchanges[-1].summary(200) if c.is_http and c.transport.exchanges else ''})")

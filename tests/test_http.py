@@ -125,3 +125,70 @@ def test_http_reproducer_replays_a_crash():
     finally:
         stop_all_servers()
     assert out["alive"] is False
+
+
+_CANCEL_202_SERVER = r'''
+# 2025-11-25 server with JSON responses (like the Kotlin SDK in session mode): a
+# tools/call is held until it completes (2 s) or the client cancels it; a cancelled
+# one is closed with 202 and no body. With "always" every tools/call gets 202.
+import json, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+MODE = sys.argv[2]
+cancelled = {}
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def send(self, status, obj=None):
+        body = json.dumps(obj).encode() if obj is not None else b""
+        self.send_response(status)
+        if obj is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Mcp-Session-Id", "s1")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        m = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if "id" not in m:
+            if m.get("method") == "notifications/cancelled":
+                cancelled.setdefault(json.dumps(m["params"]["requestId"]), threading.Event()).set()
+            return self.send(202)
+        if m["method"] == "initialize":
+            return self.send(200, {"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-11-25",
+                             "capabilities": {"tools": {}}, "serverInfo": {"name": "c202", "version": "0"}}})
+        if m["method"] == "tools/call":
+            ev = cancelled.setdefault(json.dumps(m["id"]), threading.Event())
+            if MODE == "always" or ev.wait(2):
+                return self.send(202)
+            return self.send(200, {"jsonrpc": "2.0", "id": m["id"], "result": {"content": []}})
+        return self.send(200, {"jsonrpc": "2.0", "id": m["id"], "result": {}})
+ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+'''
+
+
+@pytest.mark.parametrize("mode, flagged", [("cancelled", False), ("always", True)])
+def test_http_202_for_a_cancelled_request_is_not_a_content_type_violation(tmp_path, mode, flagged):
+    import shlex
+    import sys as _sys
+    import time as _time
+    from mcp_tester.client.session import Target
+    from mcp_tester.transport.http import HttpConfig, stop_all_servers
+    from mcp_tester.transport.stdio import StdioConfig
+    script = tmp_path / "c202.py"
+    script.write_text(_CANCEL_202_SERVER)
+    srv = StdioConfig(command=shlex.join([_sys.executable, "-I", str(script)]) + " {port} " + mode,
+                      nice=None, memory_max=None)
+    target = Target(None, timeout=3.0, startup_timeout=10.0, quiet_period=0.3,
+                    http=HttpConfig(url="http://127.0.0.1:{port}/mcp", server=srv, ready_timeout=20.0))
+    try:
+        with target.connect(era="legacy") as conn:
+            msg = conn.build("tools/call", {"name": "slow", "arguments": {}})
+            conn.send(msg)
+            _time.sleep(0.3)
+            if mode == "cancelled":
+                conn.cancel(msg["id"], "test")
+            conn.client.collect(1.0)
+            kinds = [a.kind for a in conn.client.anomalies]
+    finally:
+        stop_all_servers()
+    assert ("http-content-type" in kinds) is flagged

@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!-- Minimal C# SDK server for the cancellation checks. SDK_SRC points at a checkout of
+       modelcontextprotocol/csharp-sdk (default: a sibling csharp-sdk directory). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <SDK_SRC Condition="'$(SDK_SRC)' == ''">$(MSBuildThisFileDirectory)../../csharp-sdk</SDK_SRC>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(SDK_SRC)/src/ModelContextProtocol.AspNetCore/ModelContextProtocol.AspNetCore.csproj" />
+  </ItemGroup>
+</Project>

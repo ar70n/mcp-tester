@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from mcp_tester.upstream import fakeapi
-from mcp_tester.upstream.runner import CallResult, evaluate, minimal_args
+from mcp_tester.upstream.runner import CallResult, evaluate, minimal_args, runaway_pagination
 
 SCRIPT = Path(fakeapi.__file__)
 
@@ -173,6 +173,104 @@ def test_stall_is_released_on_reconfigure(api):
     _configure(ctl, "ok")  # releases the stalled handler
     st, _, _ = _post(data, "/search", {"query": "q"})
     assert st == 200
+
+
+def test_pagination_loop_points_every_list_page_at_itself(api):
+    # Supabase's v2 notebooks list (JSON:API): links.next names the same cursor on
+    # every page, including the pages fetched with that cursor; other endpoints
+    # are left alone.
+    from urllib.parse import parse_qs, urlsplit
+    data, ctl = api
+    _configure(ctl, "pagination-loop", profile="supabase")
+    base = f"/v2/projects/{fakeapi.SB_REF}/notebooks"
+    cursors = []
+    path = base
+    for _ in range(3):
+        st, body = _get(data, path)
+        page = json.loads(body)
+        assert st == 200 and page["data"][0]["id"] == "n1"
+        nxt = page["links"]["next"]
+        assert urlsplit(nxt).path == base
+        cursors.append(parse_qs(urlsplit(nxt).query)["page[after]"][0])
+        path = nxt
+    assert cursors == [fakeapi.PAGE_CURSOR] * 3
+    st, body = _get(data, f"/v1/projects/{fakeapi.SB_REF}")
+    assert st == 200 and json.loads(body)["status"] == "ACTIVE_HEALTHY"
+    _configure(ctl, "ok", profile="supabase")
+    assert json.loads(_get(data, base)[1])["links"]["next"] is None
+
+
+def test_pagination_loop_cursor_fields_and_has_more():
+    ok = {"data": [{"id": "cus_1"}], "has_more": False, "next_cursor": None, "nextPageToken": "t2"}
+    r = fakeapi.SCENARIOS["pagination-loop"][2](ok, {"path": "/v1/customers"})
+    assert r.status == 200 and r.body["has_more"] is True
+    assert r.body["next_cursor"] == r.body["nextPageToken"] == fakeapi.PAGE_CURSOR
+    assert ok["has_more"] is False  # the profile's body is not modified in place
+    assert fakeapi.SCENARIOS["pagination-loop"][2]([1, 2], {"path": "/x"}).body == [1, 2]
+
+
+def test_pagination_loop_neon_cursor_returns_the_first_page_again(api):
+    # Neon pages with ?cursor= until an empty page (the ok profile's last page);
+    # under pagination-loop the API ignores the cursor: page one again, same cursor.
+    data, ctl = api
+    _configure(ctl, "ok", profile="neon")
+    assert json.loads(_get(data, "/api/v2/projects?org_id=org-1&cursor=proj-1")[1])["projects"] == []
+    _configure(ctl, "pagination-loop", profile="neon")
+    for path in ("/api/v2/projects?org_id=org-1", "/api/v2/projects?org_id=org-1&cursor=x"):
+        page = json.loads(_get(data, path)[1])
+        assert page["projects"][0]["id"] == "proj-1" and page["pagination"]["cursor"] == fakeapi.PAGE_CURSOR
+    # the authentication requests stay out of the scenario
+    _configure(ctl, "500-html", profile="neon")
+    assert json.loads(_get(data, "/api/v2/auth")[1])["auth_method"] == "api_key_org"
+    assert _get(data, "/api/v2/projects?org_id=org-1")[0] == 500
+
+
+def test_wrong_types_always_changes_the_body():
+    # A list under a vendor-specific key, and an answer with no list at all: the
+    # fault must still be a fault (it was the unchanged OK body for both).
+    wrong = fakeapi.SCENARIOS["results-wrong-type"][2]
+    assert wrong({"projects": [{"id": "p"}], "pagination": {}}, {}).body["projects"] == "not-a-list"
+    assert wrong({"project": {"id": "p"}}, {}).body == {"project": "not-a-list"}
+    assert wrong({"count": 1}, {}).body == {"count": "not-a-list"}
+    bad = fakeapi.SCENARIOS["results-bad-items"][2]
+    assert bad({"branches": [{"id": "b"}]}, {}).body["branches"][0] is None
+
+
+def test_runaway_pagination_counts_requests_per_path():
+    def reqs(n, path):
+        return [{"t": float(i), "method": "GET", "path": f"{path}?page[after]=c", "host": "h", "headers": {},
+                 "body": ""} for i in range(n)]
+    assert runaway_pagination(reqs(50, "/v2/p/notebooks")) is None
+    msg = runaway_pagination(reqs(51, "/v2/p/notebooks") + reqs(3, "/v1/p"))
+    assert msg and msg.startswith("51 requests to GET /v2/p/notebooks in 50.0s")
+    assert runaway_pagination([]) is None
+
+
+def test_runaway_client_requests_are_logged_without_bulk():
+    # A client that follows the loop thousands of times: every request is still
+    # counted, but past --max-full-requests without headers and body.
+    data, ctl = _free_port(), _free_port()
+    p = subprocess.Popen([sys.executable, str(SCRIPT), "--bind", "127.0.0.1", "--http-port", str(data),
+                          "--control-port", str(ctl), "--max-full-requests", "5"],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{ctl}/", timeout=1).read()
+                break
+            except OSError:
+                time.sleep(0.1)
+        _configure(ctl, "pagination-loop", profile="supabase")
+        for _ in range(8):
+            assert _get(data, f"/v2/projects/{fakeapi.SB_REF}/notebooks")[0] == 200
+        log = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{ctl}/requests").read())
+    finally:
+        p.kill()
+        p.wait()
+    assert len(log) == 8
+    assert all(r["headers"]["Authorization"] == "Bearer k-123" for r in log[:5])
+    assert all(r["headers"] == {} and r["body"] == "" and r["path"].endswith("/notebooks") for r in log[5:])
+    assert runaway_pagination(log, limit=7).startswith("8 requests to GET /v2/projects/")
 
 
 def test_every_scenario_has_a_known_expectation():

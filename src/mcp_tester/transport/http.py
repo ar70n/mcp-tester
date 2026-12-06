@@ -730,7 +730,14 @@ class HttpTransport(Transport):
                     self._anomaly("http-no-response", f"HTTP {ex.status} for request id {ex.msg_id!r} "
                                   f"({ex.msg_method}) carried no JSON-RPC response for it", excerpt)
                 self._inbox.put(TransportEvent("no-response", ex.msg_id, ex))
-            if 200 <= ex.status < 300 and ex.content_type not in ("application/json", "text/event-stream"):
+            # A request the client cancelled with notifications/cancelled, closed with
+            # 202 and no body: the receiver "SHOULD ... not send a response for the
+            # cancelled request" (2025-11-25 cancellation), and with JSON responses
+            # there is no application/json answer that is not a response. A gap in
+            # the spec, not a server bug (the Kotlin SDK does this in session mode).
+            dropped = ex.cancel_notified and not carried and ex.status == 202 and not ex.body_len
+            if 200 <= ex.status < 300 and ex.content_type not in ("application/json", "text/event-stream") \
+                    and not dropped:
                 self._anomaly("http-content-type", f"HTTP {ex.status} answer to a request has Content-Type "
                               f"{ex.header('content-type')!r} (expected application/json or text/event-stream)",
                               excerpt)

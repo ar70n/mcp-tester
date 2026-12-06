@@ -1,0 +1,16 @@
+[package]
+name = "diff-ref-rust-http"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "diff-ref-rust-http"
+path = "src/main.rs"
+
+[dependencies]
+rmcp = { path = "../../rust-sdk/crates/rmcp", features = ["server", "macros", "transport-streamable-http-server"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "signal"] }
+tokio-util = "0.7"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+anyhow = "1"

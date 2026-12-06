@@ -35,6 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
 MB = 1024 * 1024
+MAX_FULL_REQUESTS = 2000  # beyond this many requests in a scenario, headers and bodies are not logged
 
 # --------------------------------------------------------------------------
 # Profiles: plausible "OK" bodies per vendor endpoint (method, path prefix).
@@ -216,12 +217,74 @@ def _supabase_ok(method: str, path: str, body: Any) -> Any:
     return {}
 
 
+NEON_NOW = "2026-01-01T00:00:00Z"
+NEON_ORG = {"id": "org-1", "name": "Org", "handle": "org", "plan": "free", "created_at": NEON_NOW,
+            "managed_by": "console", "updated_at": NEON_NOW}
+NEON_PROJECT = {"id": "proj-1", "platform_id": "aws", "region_id": "aws-us-east-2", "name": "Project",
+                "provisioner": "k8s-neonvm", "pg_version": 17, "proxy_host": "us-east-2.aws.neon.tech",
+                "branch_logical_size_limit": 0, "branch_logical_size_limit_bytes": 0, "store_passwords": True,
+                "active_time": 0, "cpu_used_sec": 0, "creation_source": "console", "created_at": NEON_NOW,
+                "updated_at": NEON_NOW, "owner_id": "org-1", "org_id": "org-1", "history_retention_seconds": 86400,
+                "settings": {}}
+NEON_BRANCH = {"id": "br-1", "project_id": "proj-1", "name": "main", "current_state": "ready",
+               "state_changed_at": NEON_NOW, "creation_source": "console", "default": True, "protected": False,
+               "primary": True, "cpu_used_sec": 0, "compute_time_seconds": 0, "active_time_seconds": 0,
+               "written_data_bytes": 0, "data_transfer_bytes": 0, "created_at": NEON_NOW, "updated_at": NEON_NOW}
+
+
+def _neon_ok(method: str, path: str, body: Any) -> Any:
+    """Neon API v2 (console.neon.tech/api/v2) for an organization API key; shapes from
+    @neondatabase/api-client. Only what the read-only project/branch tools need."""
+    p = path.split("?")[0].rstrip("/")
+    if p.startswith("/api/v2"):
+        p = p[len("/api/v2"):]
+    seg = p.strip("/").split("/")
+    if p == "/auth":
+        return {"auth_method": "api_key_org", "account_id": "org-1"}
+    if p.startswith("/organizations/"):
+        return NEON_ORG
+    if p == "/users/me/organizations":
+        return {"organizations": [NEON_ORG]}
+    if p == "/users/me":
+        return {"id": "user-1", "email": "mock@example.com", "name": "Mock", "last_name": "", "login": "mock",
+                "image": "", "projects_limit": 10, "branches_limit": 10, "max_autoscaling_limit": 1,
+                "plan": "free", "auth_accounts": []}
+    # Neon pages with a cursor (the last item's id) until a page comes back empty.
+    last_page = "cursor=" in path.partition("?")[2]
+    if p == "/projects/count":
+        return {"count": 1}
+    if p == "/projects":
+        return {"projects": [] if last_page else [NEON_PROJECT], "pagination": {"cursor": "proj-1"},
+                "applications": {}, "integrations": {}}
+    if seg[0] == "projects" and len(seg) == 2:  # GET /projects/{id} carries the consumption fields
+        return {"project": {**NEON_PROJECT, "data_storage_bytes_hour": 0, "data_transfer_bytes": 0,
+                            "written_data_bytes": 0, "compute_time_seconds": 0, "active_time_seconds": 0,
+                            "consumption_period_start": NEON_NOW, "consumption_period_end": NEON_NOW}}
+    if seg[0] == "projects" and len(seg) >= 3 and seg[2] == "branches":
+        if len(seg) == 3:
+            return {"branches": [] if last_page else [NEON_BRANCH], "annotations": {},
+                    "pagination": {"next": "br-1", "sort_by": "updated_at", "sort_order": "DESC"}}
+        if len(seg) == 4:
+            return {"branch": NEON_BRANCH, "annotations": {}}
+        if seg[4] == "databases":
+            return {"databases": [{"id": 1, "branch_id": "br-1", "name": "neondb", "owner_name": "neondb_owner",
+                                   "created_at": NEON_NOW, "updated_at": NEON_NOW}]}
+        if seg[4] == "roles":
+            return {"roles": [{"branch_id": "br-1", "name": "neondb_owner", "protected": False,
+                               "created_at": NEON_NOW, "updated_at": NEON_NOW}]}
+        if seg[4] == "endpoints":
+            return {"endpoints": []}
+    if seg[0] == "projects" and len(seg) >= 3 and seg[2] == "endpoints":
+        return {"endpoints": []}
+    return {}
+
+
 def _generic_ok(method: str, path: str, body: Any) -> Any:
     return {"results": [{"title": "Example", "url": "https://example.com/a", "content": "Example text."}]}
 
 
 PROFILES: dict[str, Callable[[str, str, Any], Any]] = {
-    "tavily": _tavily_ok, "exa": _exa_ok, "supabase": _supabase_ok, "generic": _generic_ok,
+    "tavily": _tavily_ok, "exa": _exa_ok, "supabase": _supabase_ok, "neon": _neon_ok, "generic": _generic_ok,
 }
 
 
@@ -235,7 +298,16 @@ def _supabase_stable(method: str, path: str) -> bool:
 
 # Requests that get the profile's OK answer whatever the scenario: what the
 # server needs just to list its tools.
-STABLE: dict[str, Callable[[str, str], bool]] = {"supabase": _supabase_stable}
+def _neon_stable(method: str, path: str) -> bool:
+    # Every MCP request authenticates the API key with GET /auth and looks the
+    # account up (an organization key: GET /organizations/{id}); a fault there
+    # is an authentication failure (HTTP 401 from the MCP endpoint), not a tool
+    # result. Keep it out of the scenario so that the faults reach the tools.
+    p = path.split("?")[0].rstrip("/")
+    return p in ("/api/v2/auth", "/api/v2/users/me") or p.startswith("/api/v2/organizations/")
+
+
+STABLE: dict[str, Callable[[str, str], bool]] = {"supabase": _supabase_stable, "neon": _neon_stable}
 
 TEXT_KEYS = {"content", "raw_content", "text", "title", "answer", "highlights", "summary", "author"}
 
@@ -269,6 +341,9 @@ def _results_key(obj: Any) -> str | None:
     if isinstance(obj, dict):
         for k in ("results", "data", "output"):
             if k in obj:
+                return k
+        for k, v in obj.items():  # e.g. Neon: {"projects": [...], "pagination": {...}}
+            if isinstance(v, list):
                 return k
     return None
 
@@ -324,7 +399,9 @@ def _many_results(ok: Any) -> Reply:
 def _wrong_types(ok: Any) -> Reply:
     if isinstance(ok, list):
         return Reply(200, "not-a-list")
-    key = _results_key(ok)
+    # Without a list, the main field gets the wrong type (e.g. {"project": "not-a-list"}),
+    # so that the scenario is still a fault and not the OK body under another name.
+    key = _results_key(ok) or (next(iter(ok)) if isinstance(ok, dict) and ok else None)
     if key:
         ok = dict(ok)
         ok[key] = "not-a-list"
@@ -344,6 +421,55 @@ def _bad_items(ok: Any) -> Reply:
 def _gzip_garbage(ok: Any) -> Reply:
     return Reply(200, raw=b"\x1f\x8b\x08\x00garbage-not-gzip" * 8,
                  headers={"Content-Type": "application/json", "Content-Encoding": "gzip"})
+
+
+PAGE_CURSOR = "mcpt-same-cursor"
+NEXT_KEYS = ("next_cursor", "nextCursor", "next_page_token", "nextPageToken", "next_page", "nextPage")
+
+
+CURSOR_PARAMS = ("cursor", "page[after]", "starting_after", "after", "page_token", "pageToken", "next")
+
+
+def _first_page_path(path: str) -> str:
+    from urllib.parse import parse_qsl, urlencode, urlsplit
+    u = urlsplit(path)
+    q = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True) if k not in CURSOR_PARAMS]
+    return u.path + ("?" + urlencode(q, safe="[]") if q else "")
+
+
+def _paginate_forever(ok: Any, req: dict) -> Reply:
+    """An API that ignores the page cursor: whatever page is asked for, the
+    answer is the first page again, with a next-page pointer that never
+    advances (JSON:API ``links.next``, cursor/token fields at the top or in a
+    ``pagination`` object, ``has_more`` kept true; Stripe-style lists page
+    with the last item's id, which never changes either). A client that
+    follows the pointer without a page cap or a progress check never stops.
+    Responses without a pointer are left as they are."""
+    first = _first_page_path(req["path"])
+    if first != req["path"]:
+        try:
+            body = json.loads(req["body"] or b"null")
+        except ValueError:
+            body = None
+        ok = PROFILES.get(STATE.profile, _generic_ok)(req["method"], first, body)
+    if not isinstance(ok, dict):
+        return Reply(200, ok)
+    ok = copy.deepcopy(ok)
+    links = ok.get("links")
+    if isinstance(links, dict) and "next" in links:
+        from urllib.parse import urlsplit
+        links["next"] = f"{urlsplit(req['path']).path}?page[size]=10&page[after]={PAGE_CURSOR}"
+    for k in NEXT_KEYS:
+        if k in ok:
+            ok[k] = PAGE_CURSOR
+    pagination = ok.get("pagination")  # e.g. Neon: {"pagination": {"cursor": ...}}
+    if isinstance(pagination, dict):
+        for k in NEXT_KEYS + ("cursor", "next"):
+            if k in pagination:
+                pagination[k] = PAGE_CURSOR
+    if "has_more" in ok:
+        ok["has_more"] = True
+    return Reply(200, ok)
 
 
 # name -> (category, expectation, builder(ok_body, request) -> Reply)
@@ -384,6 +510,8 @@ SCENARIOS: dict[str, tuple[str, str, Callable[[Any, dict], Reply]]] = {
     # redirects
     "redirect-cross-host-307": ("redirect", "either", lambda ok, r: Reply(307, raw=b"", headers={"Location": "{scheme}://redirect-target.test{path}"})),
     "redirect-loop": ("redirect", "tool-error", lambda ok, r: Reply(302, raw=b"", headers={"Location": "{path}"})),
+    # pagination: the next-page pointer never advances
+    "pagination-loop": ("pagination", "either", lambda ok, r: _paginate_forever(ok, r)),
     # time
     "stall": ("time", "tool-error", lambda ok, r: Reply(action="stall")),
     "trickle": ("time", "tool-error", lambda ok, r: Reply(200, ok, action="trickle")),
@@ -403,6 +531,7 @@ class State:
         self.profile = "generic"
         self.requests: list[dict] = []
         self.release = threading.Event()  # set: stalled handlers give up
+        self.max_full = MAX_FULL_REQUESTS
 
     def configure(self, scenario: str, profile: str) -> None:
         if scenario not in SCENARIOS:
@@ -450,6 +579,8 @@ class DataHandler(BaseHTTPRequestHandler):
                    "scheme": self.scheme, "headers": dict(self.headers.items()),
                    "body": body[:MAX_LOGGED_BODY].decode("utf-8", "replace"),
                    "body_len": len(body), "scenario": scenario}
+            if len(STATE.requests) >= STATE.max_full:  # a runaway client: keep the count, not the bulk
+                req = {**req, "headers": {}, "body": ""}
             STATE.requests.append(req)
         try:
             parsed = json.loads(body) if body else None
@@ -582,7 +713,10 @@ def main() -> None:
     ap.add_argument("--control-port", type=int, default=8099)
     ap.add_argument("--cert", help="PEM certificate chain for the impersonated host names")
     ap.add_argument("--key", help="PEM private key")
+    ap.add_argument("--max-full-requests", type=int, default=MAX_FULL_REQUESTS,
+                    help="requests per scenario logged with headers and body; later ones only by method and path")
     a = ap.parse_args()
+    STATE.max_full = a.max_full_requests
     serve(Server((a.bind, a.http_port), DataHandler))
     if a.cert and a.key:
         tls = Server((a.bind, a.https_port), TlsDataHandler)
