@@ -35,6 +35,62 @@ triggers it, a plain-shell one-liner and a `mcp-tester replay` command.
 
 Status: early. stdio and Streamable HTTP transports.
 
+## Real-world findings
+
+Bugs `mcp-tester` found in widely used MCP servers, SDKs, proxies and
+API-wrapping servers — each reported upstream with a minimal reproducer.
+
+**Fixed upstream**
+
+- **[mcp-remote](https://github.com/punkpeye/mcp-remote)** — a request cancelled
+  by a 2026-07-28 client kept running on the server: the bridge posted
+  `notifications/cancelled` instead of closing the request's response stream,
+  both under `--protocol auto`
+  ([#408](https://github.com/punkpeye/mcp-remote/issues/408) ·
+  [#409](https://github.com/punkpeye/mcp-remote/pull/409)) and from a native
+  2026 client
+  ([#414](https://github.com/punkpeye/mcp-remote/issues/414) ·
+  [#415](https://github.com/punkpeye/mcp-remote/pull/415), shipped in v0.17.5).
+- **[MCP Rust SDK (rmcp)](https://github.com/modelcontextprotocol/rust-sdk)** — a
+  stdio server exited when a notification arrived during the bootstrap window,
+  right after `server/discover`
+  ([#1505](https://github.com/modelcontextprotocol/rust-sdk/issues/1505) ·
+  [#1506](https://github.com/modelcontextprotocol/rust-sdk/pull/1506)).
+
+**Reported**
+
+- **[FastMCP](https://github.com/PrefectHQ/fastmcp)** — a proxy answered a
+  2025-11-25 client's `ping` with `-32601 Method not found` whenever its
+  backend had negotiated 2026-07-28, which removed `ping`
+  ([#7082](https://github.com/PrefectHQ/fastmcp/issues/7082) ·
+  [#7141](https://github.com/PrefectHQ/fastmcp/pull/7141)).
+- **[ToolHive](https://github.com/stacklok/toolhive)** — the streamable proxy
+  forwarded `notifications/cancelled` with the *client's* request id, so
+  cancellations never reached the stdio server behind it
+  ([#7480](https://github.com/stacklok/toolhive/issues/7480) ·
+  [#7481](https://github.com/stacklok/toolhive/pull/7481)); and it rounded
+  integers above 2^53 in every forwarded request and response
+  ([#7519](https://github.com/stacklok/toolhive/issues/7519)).
+- **[MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk)**
+  — `serveStdio` dropped to the legacy era when a claim-less notification
+  arrived during the era probe
+  ([#3236](https://github.com/modelcontextprotocol/typescript-sdk/issues/3236) ·
+  [#3237](https://github.com/modelcontextprotocol/typescript-sdk/pull/3237)).
+- **[Arcade MCP](https://github.com/ArcadeAI/arcade-mcp)** — any request, not
+  only `initialize`, opened a new HTTP session, so `max_sessions` was never
+  enforced ([#1060](https://github.com/ArcadeAI/arcade-mcp/pull/1060)).
+- **[Exa MCP](https://github.com/exa-labs/exa-mcp-server)** — some tools never
+  returned when the Exa API stopped responding, for lack of a per-request
+  timeout
+  ([#483](https://github.com/exa-labs/exa-mcp-server/issues/483) ·
+  [#484](https://github.com/exa-labs/exa-mcp-server/pull/484)).
+- **[Tavily MCP](https://github.com/tavily-ai/tavily-mcp)** — malformed upstream
+  `200` responses surfaced as JSON-RPC internal errors, or as false successes
+  ([#248](https://github.com/tavily-ai/tavily-mcp/issues/248)).
+- **[Supabase MCP](https://github.com/supabase/mcp)** — `tools/list` failed, or
+  hung, when the docs Content API was unavailable
+  ([#671](https://github.com/supabase/mcp/issues/671)).
+
 ## Install
 
 Requires Python 3.13+ and [uv](https://docs.astral.sh/uv/).
