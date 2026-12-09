@@ -273,8 +273,9 @@ right after an event with an id) and resume it:
 
 | Check | What a server that resumes must do |
 |---|---|
-| `resume.replay-after-last-event-id` | deliver the rest of the stream exactly once: nothing that came before the cut, no gap compared with a control call that was never disconnected, and the response |
+| `resume.replay-after-last-event-id` | deliver the rest of the stream exactly once: nothing that came before the cut, no gap compared with a control call that was never disconnected, and the response, which must not turn into an error because the connection dropped (a disconnection is not a cancellation) |
 | `resume.no-cross-stream-replay` | never replay messages of another stream of the session (MUST NOT) |
+| `resume.no-reroute-while-broken` | keep what a call sends while its stream is broken for that stream's resumption, instead of sending it on another live stream of the session (SHOULD) |
 | `resume.no-cross-session-replay` | never replay messages of another session, even when its request had the same id (MUST NOT; a data leak between clients) |
 | `resume.event-id-unique` | give every event of the session its own id (MUST) |
 | `resume.session-terminated-404` | answer 404 to a resumption on a session ended with DELETE (MUST) |
