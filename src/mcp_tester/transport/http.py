@@ -39,6 +39,13 @@ Implementation: one thread and one TCP connection per POST (no keep-alive),
 so that concurrent requests and long SSE streams never block each other, and
 an in-flight request can be cancelled by closing its socket (which is the
 2026-07-28 cancellation signal).
+
+2025-11-25 streams may be resumable: when a server closes the connection of a
+request's SSE stream after an event with an id and before the response, the
+transport reconnects with GET + ``Last-Event-ID`` (after the ``retry`` delay)
+as a client SHOULD ("polling"), and what those GETs deliver counts as that
+request's. For the resume.* checks, ``post(cut=...)`` / :meth:`disconnect`
+simulate a network failure and :meth:`open_stream` sends the GET.
 """
 
 from __future__ import annotations
@@ -106,7 +113,10 @@ class HttpExchange:
     resp_headers: list[tuple[str, str]] = field(default_factory=list)
     body_excerpt: str | None = None  # non-SSE body (clipped)
     body_len: int = 0
-    events: list[dict] = field(default_factory=list)  # SSE events: {"event","id","data","retry"}
+    # SSE events: {"event", "id", "id_field", "data", "retry"}. "id" is the last
+    # event ID buffer (WHATWG: it persists across events); "id_field" tells
+    # whether this event itself carried an id line.
+    events: list[dict] = field(default_factory=list)
     sse_comments: int = 0
     messages: list[str] = field(default_factory=list)  # JSON-RPC messages delivered from this exchange
     error: str | None = None
@@ -116,7 +126,25 @@ class HttpExchange:
     # The client sent notifications/cancelled for this request: the server
     # SHOULD then not answer it, so an answer without a response is fine.
     cancel_notified: bool = False
+    # Simulated network failure: the tester drops the connection right after
+    # the first SSE event for which ``cut(event)`` is true (resumability).
+    cut: Callable[[dict], bool] | None = None
+    disconnected: bool = False
+    # 2025-11-25 polling: GETs with Last-Event-ID the transport sent to finish
+    # this request's stream after the server closed the connection early.
+    resumed: list[HttpExchange] = field(default_factory=list)
     done: threading.Event = field(default_factory=threading.Event)
+
+    def all_messages(self) -> list[str]:
+        """Messages of this exchange, and of the GETs that resumed it."""
+        return self.messages + [m for g in self.resumed for m in g.messages]
+
+    @property
+    def last_event_id(self) -> str | None:
+        """What a client sends as ``Last-Event-ID`` after this stream broke:
+        the last event ID buffer, or None when no event carried an id."""
+        last = self.events[-1].get("id") if self.events else None
+        return last or None
 
     def header(self, name: str) -> str | None:
         name = name.lower()
@@ -380,18 +408,19 @@ class SSEParser:
     def __init__(self):
         self.data: list[str] = []
         self.event: str | None = None
-        self.id: str | None = None
+        self.id: str | None = None  # last event ID buffer: not reset between events
+        self.id_field = False  # the current event has its own id line
         self.retry: str | None = None
         self.comments = 0
         self.problems: list[str] = []
 
     def feed(self, line: str) -> dict | None:
         if line == "":
-            if not self.data and self.event is None and self.id is None:
+            if not self.data and self.event is None and not self.id_field and self.retry is None:
                 return None
-            ev = {"event": self.event or "message", "id": self.id, "retry": self.retry,
+            ev = {"event": self.event or "message", "id": self.id, "id_field": self.id_field, "retry": self.retry,
                   "data": "\n".join(self.data), "has_data": bool(self.data)}
-            self.data, self.event, self.retry = [], None, None
+            self.data, self.event, self.retry, self.id_field = [], None, None, False
             return ev
         if line.startswith(":"):
             self.comments += 1
@@ -404,7 +433,9 @@ class SSEParser:
         elif name == "event":
             self.event = value
         elif name == "id":
-            self.id = value
+            if "\x00" not in value:  # WHATWG: an id containing NULL is ignored
+                self.id = value
+                self.id_field = True
         elif name == "retry":
             self.retry = value
         else:
@@ -516,10 +547,12 @@ class HttpTransport(Transport):
 
     def post(self, data: bytes, headers: dict[str, str] | None = None, drop: tuple[str, ...] = (),
              method: str = "POST", replace_headers: list[tuple[str, str]] | None = None,
-             record: bool = True) -> HttpExchange:
+             record: bool = True, cut: Callable[[dict], bool] | None = None) -> HttpExchange:
         """Send one HTTP request (asynchronously). ``headers`` override or
         add, ``drop`` removes (case-insensitive) default headers;
-        ``replace_headers`` sends exactly these headers instead."""
+        ``replace_headers`` sends exactly these headers instead. With
+        ``cut``, an SSE answer is disconnected right after the first event
+        for which ``cut(event)`` is true (see :meth:`disconnect`)."""
         if self._closed:
             raise TransportClosed("transport closed")
         kind, mid, mname, obj = _classify_body(data) if data else ("invalid", None, None, None)
@@ -541,7 +574,7 @@ class HttpTransport(Transport):
             for k, v in (headers or {}).items():
                 if v is not None:
                     hdrs.append((k, v))
-        ex = HttpExchange(next(self._seq), method, self.url, hdrs, data, time.monotonic(), kind, mid, mname)
+        ex = HttpExchange(next(self._seq), method, self.url, hdrs, data, time.monotonic(), kind, mid, mname, cut=cut)
         if kind == "notification" and mname == "notifications/cancelled" and isinstance(obj.get("params"), dict):
             target = self.exchange_for(obj["params"].get("requestId"))
             if target is not None:
@@ -599,6 +632,8 @@ class HttpTransport(Transport):
             self._after_headers(ex)
             if ex.is_sse:
                 self._read_sse(ex, resp)
+                if self._should_poll(ex):
+                    self._poll(ex)
             else:
                 body = resp.read(MAX_BODY_BYTES)
                 ex.body_len = len(body)
@@ -613,7 +648,9 @@ class HttpTransport(Transport):
         except ValueError as e:
             ex.error = f"tester-side: could not send the request ({e})"
         except (OSError, http.client.HTTPException) as e:
-            if ex.cancelled:
+            if ex.disconnected:
+                ex.error = ex.error or "disconnected by the tester (simulated network failure)"
+            elif ex.cancelled:
                 ex.error = ex.error or "cancelled by the tester (stream closed)"
             else:
                 ex.error = f"{e.__class__.__name__}: {e}"
@@ -666,16 +703,66 @@ class HttpTransport(Transport):
                 text = text[:-1]
             ev = parser.feed(text)
             if ev is not None:
-                ex.events.append({k: ev[k] for k in ("event", "id", "retry")} | {"data": ev["data"][:BODY_EXCERPT]})
+                kept = {k: ev[k] for k in ("event", "id", "id_field", "retry")} | {"data": ev["data"][:BODY_EXCERPT]}
+                ex.events.append(kept)
                 if ev["has_data"] and ev["data"].strip():
                     self._deliver(ex, ev["data"])
-        ev = parser.feed("")  # a final event without its blank line is dropped by browsers; we keep it
+                if ex.cut is not None and ex.cut(kept):
+                    ex.disconnected = True
+                    self._close_socket(ex)
+                    resp.close()
+                    break
+        ev = None if ex.disconnected else parser.feed("")
+        # A final event without its blank line is dropped by browsers; we keep it.
         if ev is not None and ev["has_data"] and ev["data"].strip():
             parser.problems.append("stream ended without the blank line that terminates the last event")
             self._deliver(ex, ev["data"])
         ex.sse_comments = parser.comments
         for p in sorted(set(parser.problems)):
             self._anomaly("http-sse", f"malformed SSE stream: {p}", ex.summary())
+
+    # 2025-11-25: give up polling a stream that brings nothing new for this long.
+    POLL_IDLE = 10.0
+    MAX_POLLS = 100
+
+    def _should_poll(self, ex: HttpExchange) -> bool:
+        """2025-11-25 sending-messages: after an SSE event with an id, the
+        server MAY close the connection without ending the stream; the
+        client SHOULD then "poll" it by reconnecting (GET + Last-Event-ID)."""
+        return (self.era != "modern" and ex.method == "POST" and ex.msg_kind == "request" and _valid_id(ex.msg_id)
+                and ex.status == 200 and not (ex.cancelled or ex.disconnected or ex.cancel_notified)
+                and ex.last_event_id is not None and not self._carries_response(ex))
+
+    @staticmethod
+    def _retry_of(ex: HttpExchange, default: float) -> float:
+        """The last SSE retry field of a stream, in seconds (the client MUST wait that long before reconnecting)."""
+        retries = [ev["retry"] for ev in ex.events if (ev.get("retry") or "").isdigit()]
+        return int(retries[-1]) / 1000 if retries else default
+
+    def _poll(self, ex: HttpExchange) -> None:
+        last, retry = ex.last_event_id, self._retry_of(ex, 0.1)
+        t_new = time.monotonic()
+        for _ in range(self.MAX_POLLS):
+            time.sleep(min(retry, 5.0))
+            try:
+                gx = self.post(b"", method="GET", headers={"Last-Event-ID": last or ""})
+            except TransportClosed:
+                return
+            ex.resumed.append(gx)
+            seen = 0
+            while not gx.done.wait(0.05):
+                if len(gx.events) != seen:
+                    seen, t_new = len(gx.events), time.monotonic()
+                if self._carries_response(ex) or time.monotonic() - t_new > self.POLL_IDLE:
+                    self.disconnect(gx)
+                    gx.done.wait(2.0)
+                    break
+            if gx.events:
+                t_new = time.monotonic()
+            if self._carries_response(ex) or gx.disconnected or gx.status != 200 or not gx.is_sse \
+                    or time.monotonic() - t_new > self.POLL_IDLE:
+                return
+            last, retry = gx.last_event_id or last, self._retry_of(gx, retry)
 
     def _after_headers(self, ex: HttpExchange) -> None:
         if self.era != "modern" and ex.msg_method == "initialize" and self.session_id is None:
@@ -695,7 +782,7 @@ class HttpTransport(Transport):
                     v = obj["result"].get("protocolVersion")
                     if isinstance(v, str):
                         self.protocol_version = v
-        if ex.cancelled:
+        if ex.cancelled or ex.disconnected:
             return
         # Credentials in HTTP headers or non-JSON bodies (JSON-RPC messages are checked by the client).
         for name, value in self.secrets:
@@ -716,15 +803,7 @@ class HttpTransport(Transport):
         if ex.msg_kind == "invalid" and _valid_id(ex.msg_id) and not self._carries(ex):
             self._inbox.put(TransportEvent("no-response", ex.msg_id, ex))
         if ex.msg_kind == "request" and _valid_id(ex.msg_id):
-            carried = False
-            for raw in ex.messages:
-                try:
-                    obj = json.loads(raw)
-                except (ValueError, RecursionError):
-                    continue
-                if isinstance(obj, dict) and "id" in obj and obj.get("id") == ex.msg_id \
-                        and type(obj.get("id")) is type(ex.msg_id) and ("result" in obj or "error" in obj):
-                    carried = True
+            carried = self._carries_response(ex)
             if not carried:
                 if 200 <= ex.status < 300 and not ex.cancel_notified:
                     self._anomaly("http-no-response", f"HTTP {ex.status} for request id {ex.msg_id!r} "
@@ -747,6 +826,19 @@ class HttpTransport(Transport):
                               f"a JSON-RPC {ex.msg_kind} ({ex.msg_method or 'response'}) was answered with HTTP "
                               f"{ex.status}{' and a body' if ex.body_len or ex.events else ''} instead of 202 "
                               f"Accepted with no body", excerpt)
+
+    @staticmethod
+    def _carries_response(ex: HttpExchange) -> bool:
+        """The exchange (or the GETs that resumed it) delivered a response to its request."""
+        for raw in ex.all_messages():
+            try:
+                obj = json.loads(raw)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(obj, dict) and "id" in obj and obj.get("id") == ex.msg_id \
+                    and type(obj.get("id")) is type(ex.msg_id) and ("result" in obj or "error" in obj):
+                return True
+        return False
 
     @staticmethod
     def _carries(ex: HttpExchange) -> bool:
@@ -794,12 +886,7 @@ class HttpTransport(Transport):
                     return ex
         return None
 
-    def cancel(self, request_id: Any) -> bool:
-        """2026-07-28: closing the response stream cancels the request."""
-        ex = self.exchange_for(request_id)
-        if ex is None or ex.done.is_set():
-            return False
-        ex.cancelled = True
+    def _close_socket(self, ex: HttpExchange) -> None:
         with self._lock:
             sock = self._socks.get(ex.seq)
         if sock is not None:
@@ -811,7 +898,39 @@ class HttpTransport(Transport):
                 sock.close()
             except OSError:
                 pass
+
+    def cancel(self, request_id: Any) -> bool:
+        """2026-07-28: closing the response stream cancels the request."""
+        ex = self.exchange_for(request_id)
+        if ex is None or ex.done.is_set():
+            return False
+        ex.cancelled = True
+        self._close_socket(ex)
         return True
+
+    def disconnect(self, ex: HttpExchange) -> bool:
+        """Simulate a network failure: drop the connection of one exchange
+        now. Unlike :meth:`cancel`, this is not meant as a cancellation
+        (2025-11-25: "Disconnection SHOULD NOT be interpreted as the client
+        cancelling its request"); the stream may be resumed with
+        :meth:`open_stream`. To cut a stream after a given SSE event, pass
+        ``cut=`` to :meth:`post` instead."""
+        if ex.done.is_set():
+            return False
+        ex.disconnected = True
+        self._close_socket(ex)
+        return True
+
+    def open_stream(self, last_event_id: str | None = None, headers: dict[str, str] | None = None,
+                    cut: Callable[[dict], bool] | None = None) -> HttpExchange:
+        """HTTP GET on the MCP endpoint (2025-11-25): the standalone SSE
+        stream, or, with ``last_event_id``, the resumption of a broken stream
+        (``Last-Event-ID``; resumability-and-redelivery). The session and
+        version headers are added as for any GET."""
+        h = dict(headers or {})
+        if last_event_id is not None:
+            h["Last-Event-ID"] = last_event_id
+        return self.post(b"", method="GET", headers=h, cut=cut)
 
     # ------------------------------------------------------------ lifecycle
     def close_input(self) -> None:
