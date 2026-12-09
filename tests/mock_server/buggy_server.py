@@ -97,6 +97,10 @@ BUGS = {
     "resume-shared-store-by-request-id": "one event store for all sessions, with a request's stream named after its "
                                          "JSON-RPC id: resuming replays the events of other sessions' requests that "
                                          "had the same id",
+    "resume-cancel-on-disconnect": "a broken POST stream cancels its call (the request context ends with the "
+                                   "connection): resuming delivers only a 'context canceled' error response",
+    "resume-reroute-while-broken": "while a POST stream is broken, its call's later messages go out on another "
+                                   "live POST stream of the session instead of being kept for its resumption",
 }
 STDIO_ONLY_BUGS = {"stdout-pollution", "split-read", "no-exit-on-eof"}
 # http-cross-client-cancel: cancellations shared by every session and request of the process.
@@ -630,6 +634,7 @@ class EventStore:
         self.done: set[str] = set()  # streams that carried their final response
         self.n = 0
         self.streams = 0
+        self.live: dict[str, Collector] = {}  # streams whose POST connection is up (resume-reroute-while-broken)
 
     def new_stream(self) -> str:
         with self.cond:
@@ -647,6 +652,10 @@ class EventStore:
             self.events.append((eid, stream, data))
             self.cond.notify_all()
             return eid
+
+    def other_live(self, stream: str) -> "Collector | None":
+        with self.cond:
+            return next((c for s, c in self.live.items() if s != stream), None)
 
     def finish(self, stream: str) -> None:
         with self.cond:
@@ -802,11 +811,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.sse_write(f"id: {eid}\ndata: \n\n")  # priming event (id and empty data)
         return self.sse_write(f"id: {eid}\nevent: message\ndata: {data}\n\n")
 
-    def stream_resumable(self, c: Collector, rid, store: EventStore) -> None:
+    def stream_resumable(self, c: Collector, srv: Server, rid, store: EventStore) -> None:
         """2025-11-25 SSE for a slow tool, resumable: a priming event, then
         every message stored with its id before being sent. A disconnection
         is not a cancellation: the call goes on and its messages are kept
-        for a GET with Last-Event-ID."""
+        for a GET with Last-Event-ID (resume-cancel-on-disconnect: it is, and
+        all that is kept is an error)."""
         if "resume-shared-store-by-request-id" in self.bugs:
             stream = "r" + json.dumps(rid)
         else:
@@ -816,22 +826,41 @@ class Handler(BaseHTTPRequestHandler):
         if connected and self.fe.resumable == "poll":
             self.drop_connection()
             connected = False
-        end = time.monotonic() + 40
-        while time.monotonic() < end:
-            try:
-                m = c.q.get(timeout=0.3)
-            except queue.Empty:
-                if connected:
-                    connected = self.sse_write(": working\n\n")
-                continue
-            final = isinstance(m, dict) and m.get("id") == rid and ("result" in m or "error" in m)
-            data = json.dumps(m, separators=(",", ":"))
-            eid = store.add(stream, data, reuse_id=final and "resume-duplicate-event-id" in self.bugs)
-            if connected:
-                connected = self.sse_event(eid, data)
-            if final:
-                store.finish(stream)
-                return
+        cancel_on_drop = "resume-cancel-on-disconnect" in self.bugs
+        reroute = "resume-reroute-while-broken" in self.bugs
+        broken = False
+        if connected:
+            store.live[stream] = c
+
+        def dropped() -> None:  # the client broke the connection
+            nonlocal broken
+            broken = True
+            store.live.pop(stream, None)
+            if cancel_on_drop:
+                srv.cancelled.add(json.dumps(rid))
+                c({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "context canceled"}})
+        try:
+            end = time.monotonic() + 40
+            while time.monotonic() < end:
+                try:
+                    m = c.q.get(timeout=0.3)
+                except queue.Empty:
+                    if connected and not (connected := self.sse_write(": working\n\n")):
+                        dropped()
+                    continue
+                final = isinstance(m, dict) and m.get("id") == rid and ("result" in m or "error" in m)
+                if broken and reroute and not final and (other := store.other_live(stream)) is not None:
+                    other(m)  # out on another stream of the session, not kept for this one
+                    continue
+                data = json.dumps(m, separators=(",", ":"))
+                eid = store.add(stream, data, reuse_id=final and "resume-duplicate-event-id" in self.bugs)
+                if connected and not (connected := self.sse_event(eid, data)) and not final:
+                    dropped()
+                if final:
+                    store.finish(stream)
+                    return
+        finally:
+            store.live.pop(stream, None)
 
     def get_resumable(self, sid: str) -> None:
         """GET of a --resumable legacy server: without Last-Event-ID, the
@@ -1154,7 +1183,7 @@ class Handler(BaseHTTPRequestHandler):
             os._exit(1)
         slow = method == "tools/call" and isinstance(params, dict) and params.get("name") == "sleep"
         if slow and store is not None:
-            return self.stream_resumable(c, rid, store)
+            return self.stream_resumable(c, srv, rid, store)
         if slow:
             return self.stream_slow(c, srv, rid)
         self.send_messages(c.gather(0.3), rid, legacy=True)
