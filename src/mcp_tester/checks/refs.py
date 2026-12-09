@@ -222,3 +222,20 @@ HTTP_CANCELLATION = SpecRef(
     "2026-07-28 basic/transports/streamable-http#cancellation", spec.url(_H + "#cancellation"), "MUST",
     "Closing the SSE response stream MUST be treated by the server as cancellation of that request. The server "
     "SHOULD stop work on the cancelled request as soon as practical and MUST NOT send any further messages for it.")
+_RESUME = "basic/transports#resumability-and-redelivery"
+RESUMABILITY = SpecRef(
+    "2025-11-25 " + _RESUME, spec.legacy_url(_RESUME), "MAY",
+    "If the client wishes to resume after a disconnection, it SHOULD issue an HTTP GET to the MCP endpoint, and "
+    "include the Last-Event-ID header to indicate the last event ID it received. The server MAY use this header to "
+    "replay messages that would have been sent after the last event ID, on the stream that was disconnected, and to "
+    "resume the stream from that point. [Optional: a server that does resume must deliver what follows that id "
+    "exactly once, the response to the request included.]")
+RESUME_EVENT_IDS = SpecRef(
+    "2025-11-25 " + _RESUME, spec.legacy_url(_RESUME), "MUST",
+    "Servers MAY attach an id field to their SSE events. If present, the ID MUST be globally unique across all "
+    "streams within that session, or all streams with that specific client, if session management is not in use.")
+RESUME_SAME_STREAM = SpecRef(
+    "2025-11-25 " + _RESUME, spec.legacy_url(_RESUME), "MUST NOT",
+    "The server MAY use this header to replay messages that would have been sent after the last event ID, on the "
+    "stream that was disconnected [...]. The server MUST NOT replay messages that would have been delivered on a "
+    "different stream.")
