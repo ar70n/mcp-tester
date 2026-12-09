@@ -102,6 +102,20 @@ class Call:
         return None if self.ex.t_done is None else self.ex.t_done - self.t0
 
 
+def _failure(raw: str) -> str | None:
+    """How a response reports that the call failed (a JSON-RPC error or a
+    tool result with isError); None for a success."""
+    obj = _parse(raw)
+    if not isinstance(obj, dict):
+        return None
+    if "error" in obj:
+        return f"a JSON-RPC error ({json.dumps(obj['error'])[:200]})"
+    res = obj.get("result")
+    if isinstance(res, dict) and res.get("isError") is True:
+        return f"a tool error ({json.dumps(res)[:200]})"
+    return None
+
+
 def _event_kind(ev: dict, rid: Any) -> str:
     """none (no id of its own) | priming (id, no data) | response | message."""
     if not ev.get("id_field") or not ev.get("id"):
@@ -324,6 +338,20 @@ def replay_after_last_event_id(ctx: CheckContext) -> None:
         return
     if dups:
         return
+    # The call itself must not have been cut short by the disconnection: the
+    # control call, never disconnected, says how it ends.
+    ctrl = control.call.responses(control.messages) if control_answered else []
+    why = _failure(responses[0])
+    if ctrl and why and _failure(ctrl[0]) is None:
+        ctx.fail(f"After the stream was cut {cut_at}, the resumption delivered the response as {why}, while the "
+                 f"same call on a connection that was never broken succeeds (in {control.duration:.1f}s). The "
+                 f"server treated the disconnection as the client cancelling the call, so resuming only redelivers "
+                 f"the failure (2025-11-25: disconnection SHOULD NOT be interpreted as cancellation; a client "
+                 f"cancels with notifications/cancelled).", severity=Severity.SHOULD, conn=conn,
+                 spec=refs.LEGACY_HTTP_CANCEL, expected=f"the call's result, as without a disconnection: "
+                                                        f"{ctrl[0][:200]}",
+                 observed=responses[0][:300])
+        return
     # Something missing in the middle of what was delivered (the tail may differ
     # between two runs of a timed tool, so only inner gaps count).
     ref = control.call.progress(control.messages)
@@ -341,6 +369,32 @@ def replay_after_last_event_id(ctx: CheckContext) -> None:
                  observed=f"missing: {', '.join(missing)}")
 
 
+def _cut_a_run_b(ctx: CheckContext, conn: Connection, slow: tuple[str, dict], prefix: str) \
+        -> tuple[Call, Call, str, Resumption]:
+    """Two slow calls on one connection (one session): A, whose stream is
+    cut after its first event with an id, and B, started right after the cut
+    and left to finish on its own stream. Then A is resumed with its
+    Last-Event-ID. Skips the check when the server has no event ids or does
+    not resume."""
+    a = _broken_call(ctx, conn, slow, f"{prefix}-a")
+    last_id = a.ex.last_event_id
+    assert last_id is not None
+    b = _start(conn, slow, f"{prefix}-b")
+    _, b_took = _complete(b, max(CALL_BUDGET, ctx.target.timeout * 3))
+    if b_took is None:
+        ctx.note("call B got no response; A is resumed anyway")
+        b_took = CALL_BUDGET
+    time.sleep(0.3)
+    r = _resume(conn, last_id, lambda msgs: bool(a.responses(msgs)),
+                lambda: a.t0 + 2 * b_took + ctx.target.timeout + 1.0)
+    if r.refused is not None:
+        ctx.skip(_refused_note(r, last_id))
+    if not any(a.owns(m) for m in r.messages):
+        ctx.skip(f"the server accepted GET with Last-Event-ID {last_id!r} but replayed nothing of the broken "
+                 f"stream: it does not keep events for resumption (optional)")
+    return a, b, last_id, r
+
+
 @check("resume.no-cross-stream-replay", "Resuming one stream never replays messages of another stream",
        section=refs.RESUME_SAME_STREAM.section, url=refs.RESUME_SAME_STREAM.url, level="MUST NOT",
        severity=Severity.MUST, eras=L, transports=H, requires=("tools",),
@@ -355,22 +409,7 @@ def no_cross_stream_replay(ctx: CheckContext) -> None:
     slow = _require_slow(ctx)
     ctx.suppressed_anomalies.add("duplicate-response")  # B's response twice: reported here
     conn = ctx.connect()
-    a = _broken_call(ctx, conn, slow, "mcp-tester-stream-a")
-    last_id = a.ex.last_event_id
-    assert last_id is not None
-    b = _start(conn, slow, "mcp-tester-stream-b")
-    _, b_took = _complete(b, max(CALL_BUDGET, ctx.target.timeout * 3))
-    if b_took is None:
-        ctx.note("call B got no response; A is resumed anyway")
-        b_took = CALL_BUDGET
-    time.sleep(0.3)
-    r = _resume(conn, last_id, lambda msgs: bool(a.responses(msgs)),
-                lambda: a.t0 + 2 * b_took + ctx.target.timeout + 1.0)
-    if r.refused is not None:
-        ctx.skip(_refused_note(r, last_id))
-    if not any(a.owns(m) for m in r.messages):
-        ctx.skip(f"the server accepted GET with Last-Event-ID {last_id!r} but replayed nothing of the broken "
-                 f"stream: it does not keep events for resumption (optional)")
+    a, b, last_id, r = _cut_a_run_b(ctx, conn, slow, "mcp-tester-stream")
     leaked = [m for m in r.messages if b.owns(m)]
     ctx.note(f"A cut after event {last_id!r}; resumed with {r.gets} GET(s): {len(r.messages)} message(s), "
              f"{len(leaked)} of them B's")
@@ -379,6 +418,41 @@ def no_cross_stream_replay(ctx: CheckContext) -> None:
                  f"B, which ran on another stream of the same session and had already been delivered there"
                  + (" (B's response included: B is answered twice)" if b.responses(leaked) else "") + ".",
                  conn=conn, expected="only messages of A's stream", observed=leaked[0][:300])
+
+
+@check("resume.no-reroute-while-broken",
+       "Messages of a broken stream are kept for its resumption, not sent on another stream",
+       section=refs.POST_STREAM_RELATED.section, url=refs.POST_STREAM_RELATED.url, level="SHOULD",
+       severity=Severity.SHOULD, eras=L, transports=H, requires=("tools",),
+       requirement=refs.POST_STREAM_RELATED.requirement)
+def no_reroute_while_broken(ctx: CheckContext) -> None:
+    """The scenario of resume.no-cross-stream-replay seen from the other
+    side: while A's stream is broken, A's call goes on, and what it sends
+    meanwhile (progress, its response) belongs to A's stream, to be replayed
+    when A resumes. None of it may come out on the stream of call B, another
+    request of the same session that is still running (messages on a POST
+    stream SHOULD relate to its own request; a client that resumes A then
+    misses them). Skipped when the server has no event ids or does not
+    resume."""
+    slow = _require_slow(ctx)
+    ctx.suppressed_anomalies.add("duplicate-response")  # A's response on B's stream and on A's: reported here
+    conn = ctx.connect()
+    a, b, last_id, r = _cut_a_run_b(ctx, conn, slow, "mcp-tester-reroute")
+    on_b = [m for m in b.ex.all_messages() if a.owns(m)]
+    resumed = {_canon(m) for m in r.messages}
+    lost = [m for m in on_b if _canon(m) not in resumed]
+    ctx.note(f"A cut after event {last_id!r}; B's stream carried {len(on_b)} message(s) of A; A's resumption "
+             f"({r.gets} GET(s)) carried {sum(a.owns(m) for m in r.messages)}")
+    if on_b:
+        ctx.fail(f"While A's stream was broken (cut after event {last_id!r}), {len(on_b)} of A's message(s) were "
+                 f"sent on the stream of call B, another request of the same session, instead of being kept for "
+                 f"A's resumption"
+                 + (f"; {len(lost)} of them never reached A's resumed stream (lost for A)" if lost else
+                    " (they were also replayed to A: delivered twice)") + ". Messages on a POST stream SHOULD "
+                 "relate to its own request; a server that resumes streams should record them on the broken one "
+                 "(e.g. a call whose context is cancelled with the connection falls back to a shared channel).",
+                 conn=conn, expected="A's messages only on A's stream and its resumption",
+                 observed=on_b[0][:300])
 
 
 @check("resume.no-cross-session-replay", "Resuming a stream never replays messages of another session",

@@ -97,8 +97,47 @@ INVARIANT_TITLES = {
 }
 
 
-def invariant_findings(ctx) -> list[Finding]:
+EVENT_ID_CHECK = "resume.event-id-unique"
+INVARIANT_TITLES[EVENT_ID_CHECK] = "SSE event ids are unique across all streams of a session"
+
+
+def event_id_findings(ctx) -> list[Finding]:
+    """resume.event-id-unique, passively: on every HTTP connection of a
+    2025-11-25 run, an SSE event id the server gave to two events of the same
+    session (2025-11-25 resumability-and-redelivery: if present, the id MUST
+    be globally unique across all streams within that session). Resumption
+    GETs (Last-Event-ID) are left out, as in the active check: what they
+    replay is judged by the resume.* checks."""
+    if ctx.target.kind != "http" or ctx.era == "modern" or ctx.spec.id == EVENT_ID_CHECK:
+        return []
     out: list[Finding] = []
+    for conn in ctx.connections:
+        seen: dict[tuple, list[tuple]] = {}
+        for ex in list(getattr(conn.transport, "exchanges", [])):
+            if ex.req_header("Last-Event-ID") is not None:
+                continue
+            session = ex.req_header("Mcp-Session-Id")
+            for i, ev in enumerate(list(ex.events)):
+                if ev.get("id_field") and ev.get("id"):
+                    seen.setdefault((session, ev["id"]), []).append((ex, i))
+        dups = [(key, occ) for key, occ in seen.items() if len(occ) > 1]
+        if not dups:
+            continue
+        (_, eid), occ = dups[0]
+        where = "; ".join(f"{ex.method} stream #{ex.seq}, event {i + 1}: "
+                          f"{ex.events[i].get('data', '')[:100] or '(no data)'}" for ex, i in occ[:3])
+        out.append(Finding(
+            check_id=EVENT_ID_CHECK, title=INVARIANT_TITLES[EVENT_ID_CHECK], severity=Severity.MUST, era=ctx.era,
+            message="An SSE event id was given to more than one event of the same session (seen passively): a "
+                    "client resuming with that Last-Event-ID cannot say where it stopped.",
+            spec=refs.RESUME_EVENT_IDS, expected="every event id used once in the session",
+            observed=f"{len(dups)} repeated id(s); e.g. {eid!r} on {len(occ)} events: {where}",
+            reproducer=from_connection(conn), source="invariant", extra={"observed_during": ctx.spec.id}))
+    return out
+
+
+def invariant_findings(ctx) -> list[Finding]:
+    out: list[Finding] = event_id_findings(ctx)
     for conn in ctx.connections:
         for name, value in ctx.target.secrets:
             lines = [l for l in conn.transcript.stderr() if value in l]

@@ -234,6 +234,12 @@ RESUME_EVENT_IDS = SpecRef(
     "2025-11-25 " + _RESUME, spec.legacy_url(_RESUME), "MUST",
     "Servers MAY attach an id field to their SSE events. If present, the ID MUST be globally unique across all "
     "streams within that session, or all streams with that specific client, if session management is not in use.")
+POST_STREAM_RELATED = SpecRef(
+    "2025-11-25 basic/transports#sending-messages-to-the-server", spec.legacy_url("basic/transports"), "SHOULD",
+    "The server MAY send JSON-RPC requests and notifications before sending the JSON-RPC response. These messages "
+    "SHOULD relate to the originating client request. [...] Disconnection SHOULD NOT be interpreted as the client "
+    "cancelling its request. [...] To avoid message loss due to disconnection, the server MAY make the stream "
+    "resumable.")
 RESUME_SAME_STREAM = SpecRef(
     "2025-11-25 " + _RESUME, spec.legacy_url(_RESUME), "MUST NOT",
     "The server MAY use this header to replay messages that would have been sent after the last event ID, on the "

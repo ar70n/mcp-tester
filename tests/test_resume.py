@@ -17,8 +17,8 @@ from mcp_tester.transport.http import SSEParser
 from conftest import MOCK, run_mock
 
 CHECKS = ["resume.*"]
-IDS = ["resume.replay-after-last-event-id", "resume.no-cross-stream-replay", "resume.no-cross-session-replay",
-       "resume.event-id-unique", "resume.session-terminated-404"]
+IDS = ["resume.replay-after-last-event-id", "resume.no-cross-stream-replay", "resume.no-reroute-while-broken",
+       "resume.no-cross-session-replay", "resume.event-id-unique", "resume.session-terminated-404"]
 # The mock's sleep tool reports progress every 0.4 s: 2 s gives five events.
 CONFIG = RunConfig(slow_tool=("sleep", {"seconds": 2}))
 
@@ -99,6 +99,10 @@ RESUME_CASES = {
                                         "instead of 404, while POSTs on that session do get 404"),
     "resume-shared-store-by-request-id": ("resume.no-cross-session-replay", Severity.MUST,
                                           "progress notification(s) of client B"),
+    "resume-cancel-on-disconnect": ("resume.replay-after-last-event-id", Severity.SHOULD,
+                                    "treated the disconnection as the client cancelling the call"),
+    "resume-reroute-while-broken": ("resume.no-reroute-while-broken", Severity.SHOULD,
+                                    "never reached A's resumed stream"),
 }
 
 
@@ -112,7 +116,8 @@ def test_resume_bug_is_detected(bug):
     assert set(others.values()) == {Status.PASS}, others
     findings = report.all_findings()
     assert {f.check_id for f in findings} == {check_id}, [(f.check_id, f.message) for f in findings]
-    (f,) = findings
+    # The passive form of resume.event-id-unique may echo it from other checks.
+    (f,) = [f for f in findings if f.source != "invariant"]
     assert f.severity is severity and words in f.message, (f.severity, f.message)
     assert f.reproducer is not None and f.reproducer.transport == "http"
     resumes = [s for s in f.reproducer.sent if s.http and s.http["method"] == "GET"
@@ -150,3 +155,16 @@ def test_sse_priming_event_and_comments():
 def test_sse_id_with_null_is_ignored():
     evs = feed(["id: ok", "data: 1", "", "id: bad\x00", "data: 2", ""])
     assert [(e["id"], e["id_field"]) for e in evs] == [("ok", True), ("ok", False)]
+
+
+def test_event_id_uniqueness_is_checked_passively():
+    """resume.event-id-unique also runs as a global invariant: repeated event
+    ids are reported while running any other check over HTTP (here, the
+    control call of the replay check), with no extra requests."""
+    report = run(bugs=["resume-duplicate-event-id"], checks=["resume.replay-after-last-event-id"])
+    assert statuses(report) == {"resume.replay-after-last-event-id": Status.PASS}
+    (f,) = report.all_findings()
+    assert (f.check_id, f.source, f.severity) == ("resume.event-id-unique", "invariant", Severity.MUST)
+    assert f.extra["observed_during"] == "resume.replay-after-last-event-id"
+    assert "on 2 events" in f.observed, f.observed
+
