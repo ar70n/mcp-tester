@@ -113,7 +113,8 @@ def test_every_mock_bug_is_classified_for_http():
     spec = importlib.util.spec_from_file_location("buggy_server", MOCK)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert set(mod.BUGS) == set(HTTP_CASES) | set(GENERIC_CASES) | NOT_HTTP
+    resume = {b for b in mod.BUGS if b.startswith("resume-")}  # classified in test_resume.py
+    assert set(mod.BUGS) == set(HTTP_CASES) | set(GENERIC_CASES) | NOT_HTTP | resume
 
 
 def test_http_reproducer_replays_a_crash():

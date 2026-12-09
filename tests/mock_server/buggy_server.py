@@ -6,7 +6,7 @@ against it must produce no findings (no false positives). Each bug flag
 injects one known defect that mcp-tester must detect (no false negatives).
 
     python buggy_server.py [--era modern|legacy|dual] [--bugs bug1,bug2,...]
-    python buggy_server.py --transport http --port N [--era ...] [--bugs ...]
+    python buggy_server.py --transport http --port N [--era ...] [--bugs ...] [--resumable]
 
 Only the standard library is used, so the server is independent of any MCP
 SDK. It is intentionally simple and readable rather than fast.
@@ -85,6 +85,18 @@ BUGS = {
     "http-legacy-version-ignored": "legacy: ignores an unsupported MCP-Protocol-Version header",
     "http-legacy-get-404": "legacy: answers GET with 404",
     "http-cross-client-cancel": "keys cancellations by request id alone, across sessions and requests: any client's notifications/cancelled cancels another client's request with that id",
+    # Resumable legacy streams (--resumable; implied by these bugs)
+    "resume-ignore-last-event-id": "a GET with Last-Event-ID replays the broken stream from its first event",
+    "resume-replay-gap": "resuming skips the first event after Last-Event-ID (off by one)",
+    "resume-no-live-after-replay": "resuming replays the stored events but nothing the stream sends afterwards: "
+                                   "the response is lost",
+    "resume-duplicate-event-id": "the response event reuses the id of the event before it",
+    "resume-cross-stream": "resuming replays the later events of every stream of the session, not only the broken one",
+    "resume-serve-terminated-session": "after DELETE, a GET with Last-Event-ID still resumes the terminated session's "
+                                       "streams (POSTs get 404)",
+    "resume-shared-store-by-request-id": "one event store for all sessions, with a request's stream named after its "
+                                         "JSON-RPC id: resuming replays the events of other sessions' requests that "
+                                         "had the same id",
 }
 STDIO_ONLY_BUGS = {"stdout-pollution", "split-read", "no-exit-on-eof"}
 # http-cross-client-cancel: cancellations shared by every session and request of the process.
@@ -110,6 +122,7 @@ RESOURCES = [{"uri": "mock://doc/1", "name": "doc1", "mimeType": "text/plain"},
              {"uri": "mock://doc/2", "name": "doc2", "mimeType": "text/plain"}]
 TEMPLATES = [{"uriTemplate": "mock://doc/{id}", "name": "doc", "mimeType": "text/plain"}]
 PAGE = 2
+PROGRESS_EVERY = 0.4  # --resumable: 'sleep' with a progressToken reports progress this often
 
 
 class RpcError(Exception):
@@ -148,6 +161,7 @@ class Server:
         self.cancelled: set = set()
         self.inflight: set = set()
         self.last_id = None
+        self.progress = False  # --resumable legacy sessions: 'sleep' reports progress
 
     # ---------------------------------------------------------------- output
     sink = None  # HTTP: callable receiving every outbound message of this instance
@@ -407,22 +421,39 @@ class Server:
             return self.result(rid, {"content": [{"type": "text", "text": json.dumps(structured)}],
                                      "structuredContent": structured})
         if name == "sleep":
-            return self.sleep(rid, float(args["seconds"]))
+            meta = params.get("_meta")
+            token = meta.get("progressToken") if isinstance(meta, dict) else None
+            return self.sleep(rid, float(args["seconds"]), token if valid_id(token) else None)
         return self.tool_error(rid, "not implemented")
 
-    def sleep(self, rid, seconds: float) -> None:
+    def sleep(self, rid, seconds: float, token=None) -> None:
         key = json.dumps(rid)
+        # A fixed number of progress steps (not "while time is left"), so that two
+        # calls with the same arguments report exactly the same progress.
+        steps = int(seconds / PROGRESS_EVERY) if self.progress and token is not None else 0
+
+        def progress(n: int) -> None:
+            self.write({"jsonrpc": "2.0", "method": "notifications/progress",
+                        "params": {"progressToken": token, "progress": n, "total": steps}})
 
         def run():
             self.inflight.add(rid)
-            end = time.monotonic() + seconds
+            start = time.monotonic()
+            end = start + seconds
+            sent = 0
             while time.monotonic() < end:
                 shared = "http-cross-client-cancel" in self.bugs and key in SHARED_CANCELLED
                 if (key in self.cancelled or shared) and "ignore-cancel" not in self.bugs:
                     SHARED_CANCELLED.discard(key)
                     self.inflight.discard(rid)
                     return  # cancelled: send nothing more for this request
+                if sent < steps and time.monotonic() >= start + (sent + 1) * PROGRESS_EVERY:
+                    sent += 1
+                    progress(sent)
                 time.sleep(0.05)
+            while sent < steps:
+                sent += 1
+                progress(sent)
             self.inflight.discard(rid)
             self.result(rid, {"content": [{"type": "text", "text": f"slept {seconds}s"}]})
         if "head-of-line" in self.bugs:
@@ -496,6 +527,7 @@ def validate(schema: dict, args: dict) -> str | None:
 
 import queue
 import re
+import socket
 import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -545,25 +577,38 @@ class Collector:
 
 
 class SessionServer(Server):
-    """A legacy session: messages are routed to the HTTP request whose id they carry."""
+    """A legacy session: messages are routed to the HTTP request whose id
+    they carry (progress notifications: whose progressToken they carry)."""
 
-    def __init__(self, bugs):
+    def __init__(self, bugs, progress: bool = False):
         super().__init__("legacy", bugs)
         self.routes: dict = {}
         self.rlock = threading.Lock()
         self.sink = self.route
+        self.progress = progress
+
+    @staticmethod
+    def route_key(obj) -> str | None:
+        if not isinstance(obj, dict):
+            return None
+        params = obj.get("params")
+        if obj.get("method") == "notifications/progress" and isinstance(params, dict):
+            return "progress:" + json.dumps(params.get("progressToken"))
+        return json.dumps(obj.get("id"))
 
     def route(self, obj) -> None:
-        key = json.dumps(obj.get("id")) if isinstance(obj, dict) else None
+        key = self.route_key(obj)
         with self.rlock:
             c = self.routes.get(key)
         if c is not None:
             c(obj)
 
-    def collector(self, rid) -> Collector:
+    def collector(self, rid, token=None) -> Collector:
         c = Collector()
         with self.rlock:
             self.routes[json.dumps(rid)] = c
+            if token is not None:
+                self.routes["progress:" + json.dumps(token)] = c
         return c
 
     def release(self, rid, c: Collector) -> None:
@@ -572,10 +617,53 @@ class SessionServer(Server):
                 del self.routes[json.dumps(rid)]
 
 
+class EventStore:
+    """--resumable (2025-11-25 basic/transports#resumability-and-redelivery):
+    every SSE event a legacy session sends, in order, with an id unique
+    within the session that names its stream ("s2-7": stream s2, 7th event
+    of the session). Kept apart from the session itself, so that a bug can
+    serve it after the session is gone."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.events: list[tuple[str, str, str]] = []  # (event id, stream, data)
+        self.done: set[str] = set()  # streams that carried their final response
+        self.n = 0
+        self.streams = 0
+
+    def new_stream(self) -> str:
+        with self.cond:
+            self.streams += 1
+            return f"s{self.streams}"
+
+    def add(self, stream: str, data: str, reuse_id: bool = False) -> str:
+        with self.cond:
+            mine = [e for e in self.events if e[1] == stream]
+            if reuse_id and mine:
+                eid = mine[-1][0]  # resume-duplicate-event-id
+            else:
+                self.n += 1
+                eid = f"{stream}-{self.n}"
+            self.events.append((eid, stream, data))
+            self.cond.notify_all()
+            return eid
+
+    def finish(self, stream: str) -> None:
+        with self.cond:
+            self.done.add(stream)
+            self.cond.notify_all()
+
+    def index(self, event_id: str) -> int | None:
+        with self.cond:
+            return next((i for i, e in enumerate(self.events) if e[0] == event_id), None)
+
+
 class Frontend:
-    def __init__(self, mode: str, bugs: set):
-        self.mode, self.bugs = mode, bugs
+    def __init__(self, mode: str, bugs: set, resumable: str | None = None):
+        self.mode, self.bugs, self.resumable = mode, bugs, resumable
         self.sessions: dict[str, SessionServer] = {}
+        self.stores: dict[str, EventStore] = {}  # --resumable: per legacy session
+        self.shared_store = EventStore() if "resume-shared-store-by-request-id" in bugs else None
         self.lock = threading.Lock()
         self.hol = threading.Lock()
 
@@ -648,6 +736,10 @@ class Handler(BaseHTTPRequestHandler):
         sid = self.headers.get("Mcp-Session-Id")
         if sid is None:
             return self.reply(400, err(None, -32000, "Bad Request: missing Mcp-Session-Id"))
+        if self.fe.resumable == "no-get":
+            return self.reply_empty(405, {"Allow": "POST, DELETE"})
+        if self.fe.resumable:
+            return self.get_resumable(sid)
         if sid not in self.fe.sessions:
             return self.reply(404, err(None, -32001, "Session not found"))
         self.send_response(200)
@@ -674,7 +766,144 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404, err(None, -32001, "Session not found"))
             if "http-legacy-no-delete" not in self.bugs:
                 del self.fe.sessions[sid]
+                if "resume-serve-terminated-session" not in self.bugs:
+                    self.fe.stores.pop(sid, None)
         return self.reply_empty(200)
+
+    # ------------------------------------------------------------ resumable SSE
+    def sse_start(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.streamed = True
+
+    def sse_write(self, text: str) -> bool:
+        """False once the client is gone."""
+        try:
+            self.wfile.write(text.encode())
+            self.wfile.flush()
+            return True
+        except OSError:
+            return False
+
+    def drop_connection(self) -> None:
+        """--resumable poll: close the connection without ending the SSE
+        stream (2025-11-25: allowed after an event with an id, with a retry
+        field first); the client is expected to reconnect with Last-Event-ID."""
+        self.sse_write("retry: 200\n\n")
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def sse_event(self, eid: str, data: str) -> bool:
+        if data == "":
+            return self.sse_write(f"id: {eid}\ndata: \n\n")  # priming event (id and empty data)
+        return self.sse_write(f"id: {eid}\nevent: message\ndata: {data}\n\n")
+
+    def stream_resumable(self, c: Collector, rid, store: EventStore) -> None:
+        """2025-11-25 SSE for a slow tool, resumable: a priming event, then
+        every message stored with its id before being sent. A disconnection
+        is not a cancellation: the call goes on and its messages are kept
+        for a GET with Last-Event-ID."""
+        if "resume-shared-store-by-request-id" in self.bugs:
+            stream = "r" + json.dumps(rid)
+        else:
+            stream = store.new_stream()
+        self.sse_start()
+        connected = self.sse_event(store.add(stream, ""), "")
+        if connected and self.fe.resumable == "poll":
+            self.drop_connection()
+            connected = False
+        end = time.monotonic() + 40
+        while time.monotonic() < end:
+            try:
+                m = c.q.get(timeout=0.3)
+            except queue.Empty:
+                if connected:
+                    connected = self.sse_write(": working\n\n")
+                continue
+            final = isinstance(m, dict) and m.get("id") == rid and ("result" in m or "error" in m)
+            data = json.dumps(m, separators=(",", ":"))
+            eid = store.add(stream, data, reuse_id=final and "resume-duplicate-event-id" in self.bugs)
+            if connected:
+                connected = self.sse_event(eid, data)
+            if final:
+                store.finish(stream)
+                return
+
+    def get_resumable(self, sid: str) -> None:
+        """GET of a --resumable legacy server: without Last-Event-ID, the
+        standalone stream (priming event, keep-alives); with it, the events
+        of the broken stream after that id, then the stream live until its
+        response (poll: until the first events, then the connection is
+        closed again). ids-only: Last-Event-ID is ignored, as the spec
+        allows: the GET is a new standalone stream."""
+        last = self.headers.get("Last-Event-ID")
+        with self.fe.lock:
+            alive = sid in self.fe.sessions
+            store = self.fe.stores.get(sid)
+            if alive and store is None:
+                store = self.fe.stores[sid] = EventStore()
+        if store is None or not (alive or (last is not None and "resume-serve-terminated-session" in self.bugs)):
+            return self.reply(404, err(None, -32001, "Session not found"))
+        if last is None or self.fe.resumable == "ids-only":
+            stream = store.new_stream()
+            self.sse_start()
+            ok = self.sse_event(store.add(stream, ""), "")
+            for _ in range(30):
+                if not ok:
+                    return
+                time.sleep(1)
+                ok = self.sse_write(": keep-alive\n\n")
+            return
+        idx = store.index(last)
+        if idx is None:
+            return self.reply(400, err(None, -32000, f"Bad Request: unknown Last-Event-ID {last!r}"))
+        no_live = "resume-no-live-after-replay" in self.bugs
+        with store.cond:
+            stream = store.events[idx][1]
+            if "resume-ignore-last-event-id" in self.bugs:
+                idx = next(i for i, e in enumerate(store.events) if e[1] == stream) - 1
+            cursor, replayed, done_at_replay = idx + 1, len(store.events), stream in store.done
+        self.sse_start()
+        skip = "resume-replay-gap" in self.bugs
+        idle = 0.0
+        poll_by = time.monotonic() + 0.5
+        end = time.monotonic() + 40
+        while time.monotonic() < end:
+            with store.cond:
+                upto = replayed if no_live else len(store.events)
+                if upto == cursor and (no_live or stream not in store.done):
+                    store.cond.wait(0.3)
+                    upto = replayed if no_live else len(store.events)
+                new = store.events[cursor:upto]
+                cursor = upto
+                if no_live:
+                    finished = done_at_replay
+                else:
+                    finished = stream in store.done and upto == len(store.events)
+            for eid, s, data in new:
+                if s != stream and "resume-cross-stream" not in self.bugs:
+                    continue
+                if skip:
+                    skip = False
+                    continue
+                if not self.sse_event(eid, data):
+                    return
+            if finished:
+                return
+            if self.fe.resumable == "poll" and (new or time.monotonic() > poll_by):
+                return self.drop_connection()
+            if new:
+                idle = 0.0
+                continue
+            idle += 0.3
+            if idle >= 1.0:
+                idle = 0.0
+                if not self.sse_write(": keep-alive\n\n"):
+                    return
 
     # ------------------------------------------------------------ POST
     def do_POST(self):
@@ -872,7 +1101,7 @@ class Handler(BaseHTTPRequestHandler):
     def serve_legacy(self, msg, sid, method, has_id, rid, is_response):
         fe = self.fe
         if method == "initialize" and sid is None:
-            srv = SessionServer(self.bugs)
+            srv = SessionServer(self.bugs, progress=fe.resumable)
             c = srv.collector(rid)
             srv.handle_message(msg)
             out = c.gather(0.3)
@@ -882,6 +1111,8 @@ class Handler(BaseHTTPRequestHandler):
                 new = uuid.uuid4().hex
                 with fe.lock:
                     fe.sessions[new] = srv
+                    if fe.resumable:
+                        fe.stores[new] = fe.shared_store or EventStore()
                 extra["Mcp-Session-Id"] = new
             return self.send_messages(out, rid, extra, legacy=True)
         if sid is None:
@@ -889,8 +1120,9 @@ class Handler(BaseHTTPRequestHandler):
         with fe.lock:
             srv = fe.sessions.get(sid)
             if srv is None and "http-legacy-unknown-session-200" in self.bugs:
-                srv = fe.sessions[sid] = SessionServer(self.bugs)
+                srv = fe.sessions[sid] = SessionServer(self.bugs, progress=fe.resumable)
                 srv.initialized = True
+            store = fe.stores.setdefault(sid, EventStore()) if srv is not None and fe.resumable else None
         if srv is None:
             return self.reply(404, err(rid if has_id else None, -32001, "Session not found"))
         hv = self.headers.get("MCP-Protocol-Version")
@@ -912,12 +1144,17 @@ class Handler(BaseHTTPRequestHandler):
             if out or "http-notification-200" in self.bugs:
                 return self.reply(200, out[0] if out else {"jsonrpc": "2.0", "result": {}})
             return self.reply_empty(202)
-        c = srv.collector(rid)
+        params = msg.get("params")
+        meta = params.get("_meta") if isinstance(params, dict) else None
+        token = meta.get("progressToken") if isinstance(meta, dict) else None
+        c = srv.collector(rid, token if valid_id(token) else None)
         try:
             srv.handle_message(msg)
         except Exception:
             os._exit(1)
-        slow = method == "tools/call" and isinstance(msg.get("params"), dict) and msg["params"].get("name") == "sleep"
+        slow = method == "tools/call" and isinstance(params, dict) and params.get("name") == "sleep"
+        if slow and store is not None:
+            return self.stream_resumable(c, rid, store)
         if slow:
             return self.stream_slow(c, srv, rid)
         self.send_messages(c.gather(0.3), rid, legacy=True)
@@ -934,10 +1171,10 @@ class _Server(ThreadingHTTPServer):
     request_queue_size = int(os.environ.get("MOCK_HTTP_BACKLOG") or 128)
 
 
-def serve_http(era: str, bugs: set, port: int) -> None:
+def serve_http(era: str, bugs: set, port: int, resumable: str | None = None) -> None:
     httpd = _Server((os.environ.get("HOST") or "127.0.0.1", port), Handler)
     httpd.daemon_threads = True
-    httpd.fe = Frontend(era, bugs)  # type: ignore[attr-defined]
+    httpd.fe = Frontend(era, bugs, resumable)  # type: ignore[attr-defined]
     print(f"buggy-mock listening on http://127.0.0.1:{httpd.server_address[1]}/mcp", file=sys.stderr, flush=True)
     httpd.serve_forever()
 
@@ -948,6 +1185,10 @@ def main() -> None:
     ap.add_argument("--bugs", default="", help="comma-separated: " + ", ".join(BUGS))
     ap.add_argument("--transport", choices=["stdio", "http"], default="stdio")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT") or 0))
+    ap.add_argument("--resumable", nargs="?", const="full", choices=["full", "ids-only", "no-get", "poll"],
+                    help="HTTP, 2025-11-25 sessions: SSE event ids and progress for 'sleep'; full: Last-Event-ID "
+                         "resumption; ids-only: no replay (GET is a new stream); no-get: GET answers 405; poll: "
+                         "the server closes the connection after the first events and the client reconnects")
     a = ap.parse_args()
     bugs = {b for b in a.bugs.split(",") if b}
     unknown = bugs - set(BUGS)
@@ -955,7 +1196,8 @@ def main() -> None:
         sys.exit(f"unknown bugs: {unknown}")
     sys.setrecursionlimit(2000)
     if a.transport == "http":
-        return serve_http(a.era, bugs, a.port)
+        implied = "full" if any(b.startswith("resume-") for b in bugs) else None
+        return serve_http(a.era, bugs, a.port, a.resumable or implied)
     server = Server(a.era, bugs)
     if "stdout-pollution" in bugs:
         print("buggy-mock server started!", flush=True)

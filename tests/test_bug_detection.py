@@ -67,7 +67,8 @@ def test_all_mock_bugs_are_covered():
     spec = importlib.util.spec_from_file_location("buggy_server", MOCK)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    stdio_bugs = {b for b in mod.BUGS if not b.startswith("http-")}  # http-*: tests/test_http.py
+    # http-*: tests/test_http.py; resume-* (HTTP only): tests/test_resume.py
+    stdio_bugs = {b for b in mod.BUGS if not b.startswith(("http-", "resume-"))}
     assert stdio_bugs == set(CASES) | {"hang-on-big-int"}  # the hang is covered by the fuzz test
 
 
