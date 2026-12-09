@@ -32,6 +32,9 @@ triggers it, a plain-shell one-liner and a `mcp-tester replay` command.
   tester's own spy server behind them, to check that a cancellation really
   reaches the server behind, with the id that server knows
   (`cancel.through-intermediary`).
+- **Reconnection.** 2025-11-25 SSE streams are broken on purpose and resumed
+  with `Last-Event-ID`: the rest must arrive exactly once, from the right
+  stream, and never once the session is over (`resume.*`).
 
 Status: early. stdio and Streamable HTTP transports.
 
@@ -258,6 +261,35 @@ Era bridges are exercised with a single-era spy: `--spy-era modern` behind a
 proxy that turns 2025-11-25 clients into 2026-07-28 requests, adding the
 checks for what the bridge itself must answer in the client's era (e.g.
 `--checks 'cancel.through-intermediary*' legacy.ping`).
+
+## Reconnection and resumability
+
+Under 2025-11-25 an SSE stream may break at any time, and a server *may* make
+it resumable: it gives each SSE event an `id`, and a client that lost the
+connection sends a GET with `Last-Event-ID` to get what the stream would have
+carried after that event, on that stream only. The `resume.*` checks break a
+stream on purpose (the tester closes the TCP connection of a slow tool call
+right after an event with an id) and resume it:
+
+| Check | What a server that resumes must do |
+|---|---|
+| `resume.replay-after-last-event-id` | deliver the rest of the stream exactly once: nothing that came before the cut, no gap compared with a control call that was never disconnected, and the response |
+| `resume.no-cross-stream-replay` | never replay messages of another stream of the session (MUST NOT) |
+| `resume.no-cross-session-replay` | never replay messages of another session, even when its request had the same id (MUST NOT; a data leak between clients) |
+| `resume.event-id-unique` | give every event of the session its own id (MUST) |
+| `resume.session-terminated-404` | answer 404 to a resumption on a session ended with DELETE (MUST) |
+
+All of this is optional for the server. A server without event ids, one that
+answers the GET with 405, or one that opens a new stream and replays nothing
+is skipped with a note, never failed: only a server that does resume, and does
+it wrong, gets a finding. Servers that close the connection after an event with
+an id and expect the client to reconnect (the 2025-11-25 "polling" pattern,
+with a `retry` delay) are followed the same way by every check. 2026-07-28
+dropped the mechanism (no GET, no sessions, no `Last-Event-ID`, and a closed
+response stream is a cancellation), so these checks run in the legacy era
+only; what a modern-only server must answer to GET and DELETE is checked by
+`http.old-traffic`. They need a slow tool that keeps a stream open for a few
+seconds (auto-detected, or `--slow-tool`).
 
 ## Architecture
 
