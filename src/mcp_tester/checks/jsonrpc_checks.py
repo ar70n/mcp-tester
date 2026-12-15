@@ -351,6 +351,15 @@ def concurrent_requests(ctx: CheckContext) -> None:
         sent.append((rid, kind, msg))
     conn.client.wait_all([rid for rid, _, _ in sent], conn.wait_timeout() * 2)
     missing = [rid for rid, _, _ in sent if not conn.client.responses_for(rid)]
+    if missing and conn.is_http:
+        # An unknown-method ("error" kind) request the server answered with an
+        # HTTP client error (e.g. 400, as the Go SDK v1.9 does over the
+        # 2025-11-25 transport) was not dropped under concurrency: whether that
+        # should have been an in-band JSON-RPC error is jsonrpc.method-not-found's
+        # call, not this one.
+        kind_by_id = {rid: kind for rid, kind, _ in sent}
+        missing = [rid for rid in missing if not (kind_by_id.get(rid) == "error"
+                   and (ex := conn.exchange(rid)) is not None and ex.status is not None and ex.status >= 400)]
     if missing:
         if not conn.status().alive:
             ctx.check_alive_after(conn, "30 concurrent requests")

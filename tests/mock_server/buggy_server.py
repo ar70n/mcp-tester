@@ -69,6 +69,7 @@ BUGS = {
     "http-version-header-optional": "serves 2026-07-28 requests that lack MCP-Protocol-Version",
     "http-unsupported-version-200": "answers -32022 with HTTP 200",
     "http-method-not-found-200": "answers -32601 with HTTP 200",
+    "http-method-not-found-plaintext": "answers an unknown method with a plain-text HTTP 400, not a JSON-RPC error (Go SDK v1.9 legacy)",
     "http-removed-methods-served": "modern: still answers ping, a method removed by 2026-07-28",
     "http-notification-200": "answers notifications with 200 and a JSON body",
     "http-500-on-bad-json": "invalid JSON bodies make it answer 500 with a traceback",
@@ -549,6 +550,13 @@ def decode_header(v: str) -> str:
         except (ValueError, UnicodeDecodeError):
             return "\x00invalid-base64"
     return v
+
+
+def _is_unknown_method_error(m) -> bool:
+    e = m.get("error") if isinstance(m, dict) else None
+    return (isinstance(e, dict) and e.get("code") == -32601
+            and str(e.get("message", "")).startswith("Method not found:")
+            and "initialize" not in str(e.get("message", "")))
 
 
 def err(rid, code, message, data=None) -> dict:
@@ -1117,6 +1125,14 @@ class Handler(BaseHTTPRequestHandler):
         if not out:
             return self.reply_empty(200, extra)  # nothing to say: the request is "dropped"
         mine = [m for m in out if isinstance(m, dict) and m.get("id") == rid]
+        if "http-method-not-found-plaintext" in self.bugs and mine and _is_unknown_method_error(mine[0]):
+            # Go SDK v1.9 over 2025-11-25: an unknown-method POST gets a bare
+            # text/plain 400, not a correlatable JSON-RPC error.
+            self.send_response(400)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"JSON RPC not handled: unsupported\n")
+            return
         # 2025-11-25 answers JSON-RPC errors in-band with HTTP 200; its 404
         # means "session not found" (a client must then start a new session).
         # The 400/404 statuses for JSON-RPC errors are 2026-07-28 only.

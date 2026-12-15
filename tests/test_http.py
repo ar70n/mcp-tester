@@ -43,6 +43,7 @@ HTTP_CASES = {
     "http-version-header-optional": ("modern", ["http.version-header-missing"], {"http.version-header-missing"}),
     "http-unsupported-version-200": ("modern", ["http.unsupported-version"], {"http.unsupported-version"}),
     "http-method-not-found-200": ("modern", ["http.method-not-found-404"], {"http.method-not-found-404"}),
+    "http-method-not-found-plaintext": ("legacy", ["jsonrpc.method-not-found"], {"jsonrpc.method-not-found"}),
     "http-removed-methods-served": ("modern", ["http.removed-methods-404"], {"http.removed-methods-404"}),
     "http-notification-200": ("modern", ["http.notification-accepted"], {"http.notification-accepted"}),
     "http-500-on-bad-json": ("modern", ["http.malformed-body"], {"http.malformed-body", "http.no-5xx"}),
@@ -107,6 +108,17 @@ def test_http_bug_is_detected(bug):
             assert f.reproducer is not None and f.reproducer.sent and f.reproducer.transport == "http"
     if bug in CRASHES:
         assert any(f.severity is Severity.CRASH for f in report.all_findings()), "crash must be graded as crash"
+
+
+def test_plaintext_method_not_found_is_not_a_concurrency_drop():
+    # A server that answers unknown methods with a plain-text HTTP 400 (Go SDK
+    # v1.9 over 2025-11-25) must be flagged by jsonrpc.method-not-found, not
+    # mis-reported by jsonrpc.concurrent-requests as a response dropped under load.
+    report = run_mock(era="legacy", bugs=["http-method-not-found-plaintext"],
+                      checks=["jsonrpc.concurrent-requests", "jsonrpc.method-not-found"], transport="http")
+    found = finding_ids(report)
+    assert "jsonrpc.method-not-found" in found, found
+    assert "jsonrpc.concurrent-requests" not in found, found
 
 
 def test_every_mock_bug_is_classified_for_http():
