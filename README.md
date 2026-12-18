@@ -1,5 +1,8 @@
 # mcp-tester
 
+[![CI](https://github.com/ar70n/mcp-tester/actions/workflows/ci.yml/badge.svg)](https://github.com/ar70n/mcp-tester/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/mcp-torture)](https://pypi.org/project/mcp-torture/)
+
 Black-box conformance and property-based fuzz testing for
 [Model Context Protocol](https://modelcontextprotocol.io) (MCP) servers.
 
@@ -101,10 +104,19 @@ API-wrapping servers — each reported upstream with a minimal reproducer.
 
 ## Install
 
-Requires Python 3.13+ and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.13+. Published on PyPI as
+[`mcp-torture`](https://pypi.org/project/mcp-torture/) (`mcp-tester` was
+taken); it installs both an `mcp-torture` and an `mcp-tester` command.
 
 ```sh
-uv sync            # in a clone of this repository
+uvx mcp-torture --help                 # run without installing, with uv
+pipx install mcp-torture               # or install it: mcp-tester / mcp-torture
+```
+
+From a clone of this repository, with [uv](https://docs.astral.sh/uv/):
+
+```sh
+uv sync
 uv run mcp-tester --help
 ```
 

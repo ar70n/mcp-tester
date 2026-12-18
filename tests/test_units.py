@@ -73,3 +73,13 @@ def test_deeply_nested_raw_request_is_still_correlated():
     assert id_key(3) in c.requests
     c._ingest('{"jsonrpc":"2.0","id":3,"result":{}}')
     assert not c.anomalies
+
+
+def test_version_matches_pyproject():
+    # The release workflow tags from pyproject; --version reads __version__.
+    import tomllib
+    from pathlib import Path
+
+    from mcp_tester import __version__
+    pyproject = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text())
+    assert pyproject["project"]["version"] == __version__

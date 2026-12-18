@@ -1,5 +1,5 @@
 [project]
-name = "mcp-tester"
+name = "mcp-torture"
 version = "0.1.0"
 description = "Black-box conformance and property-based fuzz testing for Model Context Protocol (MCP) servers"
 authors = [
@@ -8,15 +8,36 @@ authors = [
 requires-python = ">=3.13"
 license = "MIT"
 readme = "README.md"
+keywords = ["mcp", "model-context-protocol", "fuzzing", "property-based-testing", "conformance", "hypothesis", "json-rpc"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
+]
 dependencies = [
     "hypothesis>=6.170.17",
     "hypothesis-jsonschema>=0.23.2",
     "jsonschema>=4.26.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/ar70n/mcp-tester"
+Repository = "https://github.com/ar70n/mcp-tester"
+Issues = "https://github.com/ar70n/mcp-tester/issues"
+
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# Published on PyPI as mcp-torture (mcp-tester was taken); the import package keeps its name.
+module-name = "mcp_tester"
 
 [dependency-groups]
 dev = [
@@ -25,6 +46,7 @@ dev = [
 ]
 
 [project.scripts]
+mcp-torture = "mcp_tester.cli:main"
 mcp-tester = "mcp_tester.cli:main"
 
 [tool.pytest.ini_options]
