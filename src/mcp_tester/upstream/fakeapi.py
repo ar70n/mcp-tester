@@ -279,12 +279,86 @@ def _neon_ok(method: str, path: str, body: Any) -> Any:
     return {}
 
 
+FC_DOC = {"markdown": "# Example\n\nExample page text.",
+          "metadata": {"title": "Example", "description": "Example page", "language": "en",
+                       "sourceURL": "https://example.com/a", "url": "https://example.com/a",
+                       "statusCode": 200, "contentType": "text/html", "scrapeId": "scrape-1",
+                       "creditsUsed": 1}}
+
+
+def _firecrawl_ok(method: str, path: str, body: Any) -> Any:
+    """Firecrawl API v2 (api.firecrawl.dev, or FIRECRAWL_API_URL for a self-hosted
+    instance); shapes from the ``firecrawl`` JS SDK. Async jobs (crawl, batch
+    scrape, agent, extract) answer ``completed`` at once so that one status call
+    is enough; crawl/batch status pages with an absolute ``next`` URL until it is
+    null."""
+    p = path.split("?")[0].rstrip("/")
+    if p.startswith("/v1/") or p.startswith("/v2/"):
+        p = p[3:]
+    seg = p.strip("/").split("/")
+    head = seg[0] if seg else ""
+    if head == "scrape" and len(seg) == 1:
+        return {"success": True, "data": FC_DOC}
+    if head == "map":
+        return {"success": True, "links": [{"url": "https://example.com/a", "title": "Example",
+                                             "description": "Example page"}]}
+    if head == "search" and len(seg) == 1:
+        return {"success": True, "data": {"web": [{"url": "https://example.com/a", "title": "Example result",
+                                                   "description": "Example content about the query.",
+                                                   "position": 1}]},
+                "creditsUsed": 2, "id": "search-1"}
+    if head == "parse":
+        return {"success": True, "data": FC_DOC}
+    if head in ("crawl", "batch") or (head == "extract") or (head == "agent"):
+        jobs = [s for s in seg if s not in ("crawl", "batch", "scrape", "extract", "agent")]
+        if method == "POST" and not jobs:
+            return {"success": True, "id": "job-1", "url": "https://api.firecrawl.dev/v2/" + p.strip("/") + "/job-1"}
+        if seg[-1] == "errors":
+            return {"errors": [], "robotsBlocked": []}
+        if head == "agent":
+            return {"success": True, "status": "completed", "data": {"answer": "Example agent answer."},
+                    "creditsUsed": 3, "expiresAt": "2026-12-31T00:00:00.000Z"}
+        if head == "extract":
+            return {"success": True, "status": "completed", "data": {"answer": "Example extract."},
+                    "expiresAt": "2026-12-31T00:00:00.000Z"}
+        return {"success": True, "status": "completed", "completed": 1, "total": 1, "creditsUsed": 1,
+                "expiresAt": "2026-12-31T00:00:00.000Z", "next": None, "data": [FC_DOC]}
+    if head == "team":
+        if "token-usage" in seg:
+            return {"success": True, "data": {"remainingTokens": 1000, "planTokens": 1000,
+                                              "billingPeriodStart": None, "billingPeriodEnd": None}}
+        if "queue-status" in seg:
+            return {"success": True, "jobsInQueue": 0, "activeJobsInQueue": 0, "waitingJobsInQueue": 0,
+                    "maxConcurrency": 2, "mostRecentSuccess": None}
+        if "historical" in seg:
+            return {"success": True, "periods": [{"startDate": "2026-12-01T00:00:00.000Z",
+                                                  "endDate": "2026-12-31T00:00:00.000Z", "creditsUsed": 10}]}
+        return {"success": True, "data": {"remainingCredits": 500, "planCredits": 500,
+                                          "billingPeriodStart": "2026-12-01T00:00:00.000Z",
+                                          "billingPeriodEnd": "2026-12-31T00:00:00.000Z"}}
+    if head == "monitor":
+        mon = {"id": "mon-1", "name": "Example monitor", "status": "active", "cron": "0 * * * *",
+               "timezone": "UTC", "createdAt": "2026-12-01T00:00:00.000Z"}
+        if len(seg) == 1:
+            return {"success": True, "data": [mon] if method == "GET" else mon}
+        if "checks" in seg:
+            check = {"id": "chk-1", "monitorId": "mon-1", "status": "completed",
+                     "createdAt": "2026-12-01T00:00:00.000Z", "pages": []}
+            return {"success": True, "data": check if len(seg) == 4 else [check]}
+        return {"success": True, "data": mon}
+    if head == "feedback":
+        return {"success": True, "id": "fb-1"}
+    return {"success": True, "data": [{"title": "Example", "url": "https://example.com/a",
+                                       "content": "Example text."}]}
+
+
 def _generic_ok(method: str, path: str, body: Any) -> Any:
     return {"results": [{"title": "Example", "url": "https://example.com/a", "content": "Example text."}]}
 
 
 PROFILES: dict[str, Callable[[str, str, Any], Any]] = {
-    "tavily": _tavily_ok, "exa": _exa_ok, "supabase": _supabase_ok, "neon": _neon_ok, "generic": _generic_ok,
+    "tavily": _tavily_ok, "exa": _exa_ok, "supabase": _supabase_ok, "neon": _neon_ok, "firecrawl": _firecrawl_ok,
+    "generic": _generic_ok,
 }
 
 
@@ -309,7 +383,8 @@ def _neon_stable(method: str, path: str) -> bool:
 
 STABLE: dict[str, Callable[[str, str], bool]] = {"supabase": _supabase_stable, "neon": _neon_stable}
 
-TEXT_KEYS = {"content", "raw_content", "text", "title", "answer", "highlights", "summary", "author"}
+TEXT_KEYS = {"content", "raw_content", "text", "title", "answer", "highlights", "summary", "author", "markdown",
+             "description"}
 
 
 def _map_text(obj: Any, fn: Callable[[str], Any]) -> Any:
@@ -469,6 +544,12 @@ def _paginate_forever(ok: Any, req: dict) -> Reply:
                 pagination[k] = PAGE_CURSOR
     if "has_more" in ok:
         ok["has_more"] = True
+    if "next" in ok and (ok["next"] is None or isinstance(ok["next"], str)) and isinstance(ok.get("data"), list):
+        # Firecrawl: crawl/batch status pages carry an absolute ``next`` URL
+        # (null on the last page); point it at the same page forever.
+        from urllib.parse import urlsplit
+        host = req.get("host") or "localhost"
+        ok["next"] = f"{req.get('scheme', 'http')}://{host}{urlsplit(req['path']).path}?skip=0&next={PAGE_CURSOR}"
     return Reply(200, ok)
 
 

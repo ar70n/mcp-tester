@@ -97,7 +97,16 @@ API-wrapping servers — each reported upstream with a minimal reproducer.
   returned when the Exa API stopped responding, for lack of a per-request
   timeout
   ([#483](https://github.com/exa-labs/exa-mcp-server/issues/483) ·
-  [#484](https://github.com/exa-labs/exa-mcp-server/pull/484)).
+  [#484](https://github.com/exa-labs/exa-mcp-server/pull/484)); and a `200`
+  response without a `results` array read as "no results" instead of an error
+  ([#503](https://github.com/exa-labs/exa-mcp-server/pull/503)).
+- **[Firecrawl MCP](https://github.com/firecrawl/firecrawl-mcp-server)** —
+  `firecrawl_crawl` and `firecrawl_check_crawl_status` paged crawl results
+  forever when a page's `next` pointed back at itself
+  ([#871](https://github.com/firecrawl/firecrawl-mcp-server/pull/871)).
+- **[Notion MCP](https://github.com/makenotion/notion-mcp-server)** — every tool
+  call hung forever when the Notion API accepted a request and never finished
+  the response ([#400](https://github.com/makenotion/notion-mcp-server/pull/400)).
 - **[Tavily MCP](https://github.com/tavily-ai/tavily-mcp)** — malformed upstream
   `200` responses surfaced as JSON-RPC internal errors, or as false successes
   ([#248](https://github.com/tavily-ai/tavily-mcp/issues/248)).
