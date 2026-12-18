@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: pytest (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The suite starts real server processes; splitting it keeps wall time down.
+        group:
+          - units-and-stdio
+          - http-and-resume
+          - intermediaries-and-upstream
+        include:
+          - group: units-and-stdio
+            files: tests/test_units.py tests/test_clean_mock.py tests/test_bug_detection.py tests/test_fuzz.py
+          - group: http-and-resume
+            files: tests/test_http.py tests/test_resume.py
+          - group: intermediaries-and-upstream
+            files: tests/test_intermediary.py tests/test_upstream.py
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --locked
+      - name: Test
+        run: uv run pytest -q --durations=10 ${{ matrix.files }}
+
+  build:
+    name: build and smoke-test the wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Build sdist and wheel
+        run: uv build
+      - name: Run the CLI from the built wheel, as uvx would
+        run: |
+          uvx --from dist/*.whl mcp-torture --help
+          uvx --from dist/*.whl mcp-torture list-checks > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/

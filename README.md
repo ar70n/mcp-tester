@@ -1,5 +1,8 @@
 # mcp-tester
 
+[![CI](https://github.com/ar70n/mcp-tester/actions/workflows/ci.yml/badge.svg)](https://github.com/ar70n/mcp-tester/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/mcp-torture)](https://pypi.org/project/mcp-torture/)
+
 Black-box conformance and property-based fuzz testing for
 [Model Context Protocol](https://modelcontextprotocol.io) (MCP) servers.
 
@@ -59,6 +62,10 @@ API-wrapping servers — each reported upstream with a minimal reproducer.
   right after `server/discover`
   ([#1505](https://github.com/modelcontextprotocol/rust-sdk/issues/1505) ·
   [#1506](https://github.com/modelcontextprotocol/rust-sdk/pull/1506)).
+- **[Supabase MCP](https://github.com/supabase/mcp)** — `tools/list` failed, or
+  hung, when the docs Content API was unavailable
+  ([#671](https://github.com/supabase/mcp/issues/671) ·
+  [#721](https://github.com/supabase/mcp/pull/721)).
 
 **Reported**
 
@@ -90,16 +97,22 @@ API-wrapping servers — each reported upstream with a minimal reproducer.
 - **[Tavily MCP](https://github.com/tavily-ai/tavily-mcp)** — malformed upstream
   `200` responses surfaced as JSON-RPC internal errors, or as false successes
   ([#248](https://github.com/tavily-ai/tavily-mcp/issues/248)).
-- **[Supabase MCP](https://github.com/supabase/mcp)** — `tools/list` failed, or
-  hung, when the docs Content API was unavailable
-  ([#671](https://github.com/supabase/mcp/issues/671)).
 
 ## Install
 
-Requires Python 3.13+ and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.13+. Published on PyPI as
+[`mcp-torture`](https://pypi.org/project/mcp-torture/) (`mcp-tester` was
+taken); it installs both an `mcp-torture` and an `mcp-tester` command.
 
 ```sh
-uv sync            # in a clone of this repository
+uvx mcp-torture --help                 # run without installing, with uv
+pipx install mcp-torture               # or install it: mcp-tester / mcp-torture
+```
+
+From a clone of this repository, with [uv](https://docs.astral.sh/uv/):
+
+```sh
+uv sync
 uv run mcp-tester --help
 ```
 
