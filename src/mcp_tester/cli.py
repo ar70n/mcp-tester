@@ -369,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--image", required=True, help="Docker image of the server under test")
     up.add_argument("--cmd", required=True, help="stdio command inside the image")
     up.add_argument("--profile", default="generic", help="fake API profile for plausible answers "
-                    "(tavily, exa, generic)")
+                    "(tavily, exa, supabase, neon, firecrawl, generic)")
     up.add_argument("--host", action="append", default=[], metavar="NAME",
                     help="vendor host name to impersonate (DNS alias + TLS certificate), repeatable")
     up.add_argument("--base-url-env", action="append", type=_kv, default=[], metavar="VAR=URL",

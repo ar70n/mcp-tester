@@ -300,3 +300,21 @@ def test_evaluate_properties():
     c = CallResult("t", {}, "tool-error", 0.1, "API error (503)")
     evaluate(c, "{}", "tool-error", "status", "SECRET-1")
     assert c.problems == []
+
+
+def test_firecrawl_profile_and_crawl_status_next_loop(api):
+    # Firecrawl crawl status pages with an absolute ``next`` URL (null on the last
+    # page); under pagination-loop it points at the same page forever.
+    data, ctl = api
+    _configure(ctl, "ok", profile="firecrawl")
+    st, body, _ = _post(data, "/v2/scrape", {"url": "https://example.com/a"})
+    assert st == 200 and json.loads(body)["data"]["markdown"]
+    st, body, _ = _post(data, "/v2/crawl", {"url": "https://example.com/a"})
+    assert json.loads(body)["id"] == "job-1"
+    page = json.loads(_get(data, "/v2/crawl/job-1")[1])
+    assert page["status"] == "completed" and page["next"] is None
+    _configure(ctl, "pagination-loop", profile="firecrawl")
+    first = json.loads(_get(data, "/v2/crawl/job-1")[1])["next"]
+    path = first.split(f":{data}", 1)[1]
+    assert json.loads(_get(data, path)[1])["next"] == first
+    _configure(ctl, "ok", profile="tavily")
