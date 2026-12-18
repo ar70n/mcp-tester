@@ -59,6 +59,16 @@ API-wrapping servers — each reported upstream with a minimal reproducer.
   right after `server/discover`
   ([#1505](https://github.com/modelcontextprotocol/rust-sdk/issues/1505) ·
   [#1506](https://github.com/modelcontextprotocol/rust-sdk/pull/1506)).
+- **[Supabase MCP](https://github.com/supabase/mcp)** — `tools/list` failed, or
+  hung, when the docs Content API was unavailable
+  ([#671](https://github.com/supabase/mcp/issues/671) ·
+  [#721](https://github.com/supabase/mcp/pull/721)).
+- **[Arcade MCP](https://github.com/ArcadeAI/arcade-mcp)** — any request, not
+  only `initialize`, opened a new HTTP session, so `max_sessions` was never
+  enforced. Reported with a fix
+  ([#1060](https://github.com/ArcadeAI/arcade-mcp/pull/1060)); the maintainers
+  shipped their own in
+  [#1064](https://github.com/ArcadeAI/arcade-mcp/pull/1064).
 
 **Reported**
 
@@ -66,22 +76,20 @@ API-wrapping servers — each reported upstream with a minimal reproducer.
   2025-11-25 client's `ping` with `-32601 Method not found` whenever its
   backend had negotiated 2026-07-28, which removed `ping`
   ([#7082](https://github.com/PrefectHQ/fastmcp/issues/7082) ·
-  [#7141](https://github.com/PrefectHQ/fastmcp/pull/7141)).
+  [#7454](https://github.com/PrefectHQ/fastmcp/pull/7454)).
 - **[ToolHive](https://github.com/stacklok/toolhive)** — the streamable proxy
   forwarded `notifications/cancelled` with the *client's* request id, so
   cancellations never reached the stdio server behind it
   ([#7480](https://github.com/stacklok/toolhive/issues/7480) ·
   [#7481](https://github.com/stacklok/toolhive/pull/7481)); and it rounded
   integers above 2^53 in every forwarded request and response
-  ([#7519](https://github.com/stacklok/toolhive/issues/7519)).
+  ([#7519](https://github.com/stacklok/toolhive/issues/7519) ·
+  [#7629](https://github.com/stacklok/toolhive/pull/7629)).
 - **[MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk)**
   — `serveStdio` dropped to the legacy era when a claim-less notification
   arrived during the era probe
   ([#3236](https://github.com/modelcontextprotocol/typescript-sdk/issues/3236) ·
   [#3237](https://github.com/modelcontextprotocol/typescript-sdk/pull/3237)).
-- **[Arcade MCP](https://github.com/ArcadeAI/arcade-mcp)** — any request, not
-  only `initialize`, opened a new HTTP session, so `max_sessions` was never
-  enforced ([#1060](https://github.com/ArcadeAI/arcade-mcp/pull/1060)).
 - **[Exa MCP](https://github.com/exa-labs/exa-mcp-server)** — some tools never
   returned when the Exa API stopped responding, for lack of a per-request
   timeout
@@ -90,9 +98,6 @@ API-wrapping servers — each reported upstream with a minimal reproducer.
 - **[Tavily MCP](https://github.com/tavily-ai/tavily-mcp)** — malformed upstream
   `200` responses surfaced as JSON-RPC internal errors, or as false successes
   ([#248](https://github.com/tavily-ai/tavily-mcp/issues/248)).
-- **[Supabase MCP](https://github.com/supabase/mcp)** — `tools/list` failed, or
-  hung, when the docs Content API was unavailable
-  ([#671](https://github.com/supabase/mcp/issues/671)).
 
 ## Install
 
