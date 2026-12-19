@@ -287,6 +287,12 @@ def test_minimal_args():
                                               "tags": ["https://example.com/a"]}
 
 
+def test_minimal_args_identifiers_have_no_spaces():
+    schema = {"required": ["owner", "repo", "query"], "properties": {
+        "owner": {"type": "string"}, "repo": {"type": "string"}, "query": {"type": "string"}}}
+    assert minimal_args(schema) == {"owner": "mcpt-test", "repo": "mcpt-test", "query": "test query"}
+
+
 def test_evaluate_properties():
     c = CallResult("t", {}, "result", 0.1, "No results found")
     evaluate(c, '{"result":{}}', "tool-error", "malformed", "SECRET-1")
