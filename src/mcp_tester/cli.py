@@ -312,10 +312,12 @@ def cmd_upstream(a) -> int:
         headers[hname.strip()] = value.strip()
     if secret is None and any("{secret}" in v for v in headers.values()):
         secret = a.secret_prefix + "MCPTCANARY" + _secrets.token_hex(12)
-    profile, openapi_routes = a.profile, None
+    profile, openapi_routes, openapi_ops = a.profile, None, None
     if a.openapi:
+        from .upstream.audit import operations
         from .upstream.openapi import load_spec, routes
-        openapi_routes = routes(load_spec(a.openapi))
+        spec = load_spec(a.openapi)
+        openapi_routes, openapi_ops = routes(spec), operations(spec)
         if profile == "generic":
             profile = "openapi"
     cfg = UpstreamConfig(image=a.image, command=shlex.split(a.cmd), profile=profile, env=env, secret=secret,
@@ -323,13 +325,14 @@ def cmd_upstream(a) -> int:
                          tools=a.tool or None, exclude_tools=list(a.exclude_tool), tool_args=tool_args,
                          hang_timeout=a.hang_timeout, memory=a.docker_memory, extra_docker=list(a.docker_arg),
                          http_port=a.http_port, http_path=a.path, headers=headers,
-                         openapi_routes=openapi_routes, openapi_source=a.openapi)
+                         openapi_routes=openapi_routes, openapi_source=a.openapi,
+                         audit=not a.no_audit, openapi_ops=openapi_ops, read_only=a.read_only)
     try:
         results = run_all(cfg, Path(a.out))
     finally:
         cleanup_run()
     n = sum(len(c.problems) for r in results for c in r.calls) + sum(len(r.problems) for r in results)
-    print(f"violations: {n}\nreport: {Path(a.out) / 'upstream.md'}")
+    print(f"violations: {n} (audit: {cfg.audit_problems})\nreport: {Path(a.out) / 'upstream.md'}")
     return 0
 
 
@@ -403,6 +406,10 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--header", action="append", default=[], metavar="'NAME: VALUE'",
                     help="HTTP mode: header sent on every request; {secret} in the value is replaced by the API "
                          "key canary (e.g. 'Authorization: Bearer {secret}')")
+    up.add_argument("--no-audit", action="store_true", help="skip the audit pass (each tool alone, checking the "
+                    "requests it sends: read-only writes, path injection, key in URL, OpenAPI conformance)")
+    up.add_argument("--read-only", action="store_true", help="the server runs in a read-only mode: no tool may "
+                    "send PUT, PATCH, DELETE or a non-reading POST")
     up.add_argument("--out", default="mcp-tester-upstream")
     up.set_defaults(func=cmd_upstream)
 

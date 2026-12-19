@@ -241,6 +241,24 @@ mcp-tester upstream --image my-sentry-mcp --cmd "sentry-mcp mcp" \
   --host sentry.io --host us.sentry.io --secret-env SENTRY_AUTH_TOKEN
 ```
 
+### Audit: what the server sends
+
+Before the scenarios, an audit pass calls the tools one at a time against the
+control answers, so that each request the fake API sees belongs to one tool,
+and checks what the server sends rather than how it copes:
+
+| Property | Violated when |
+|---|---|
+| `readonly-write` | a tool annotated `readOnlyHint: true` (every tool, with `--read-only`) sends PUT, PATCH, DELETE or a POST to an operation that does not read |
+| `annotation-mismatch` | a tool annotated `destructiveHint: false` sends DELETE |
+| `path-injection` | a second round sets the tools' string arguments to `mcptinj/../../mcptesc?mcptq=1#f`; the value changed the request path or added a query parameter (it went into the URL unencoded) |
+| `key-in-url` | the API key travels in the URL |
+| `spec-mismatch` | with `--openapi`: a method the path does not have, a missing required query parameter or form field, a JSON body that does not validate against the operation's schema, or a path or query value `undefined`, `null`, `NaN` or `[object Object]` |
+| `unknown-endpoint` | (informational) no operation of the document matches |
+
+Tools that answered without calling the API are listed in the report and are
+not judged by the fault scenarios. `--no-audit` skips the pass.
+
 ## Testing intermediaries (proxies, bridges, gateways)
 
 Pointed at a proxy, a client only sees the proxy. When the client cancels a
