@@ -56,6 +56,8 @@ SSRF_HOST = fakeapi.SSRF_TARGET
 CA_IN_CONTAINER = "/mcpt-upstream/ca.pem"
 UNBOUNDED_LIMIT = 1024 * 1024  # bytes of tool output considered "bounded"
 PAGINATION_LIMIT = 50  # requests to one path in a scenario before pagination counts as unbounded
+IDENT_RE = re.compile(r"(id|ids|slug|ref|name|owner|repo|org|key|handle|domain|branch|tag|sha|path|username)$",
+                      re.IGNORECASE)
 STACK_RE = re.compile(r"(\n\s+at .+[:(]\d+:\d+\)?|node_modules/|/app/(dist|build|src)/|Traceback \(most recent)")
 
 
@@ -149,7 +151,10 @@ def minimal_args(schema: dict, overrides: dict | None = None) -> dict:
             out[k] = s["const"]
         elif t == "string":
             lk = k.lower()
-            out[k] = "https://example.com/a" if ("url" in lk or s.get("format") == "uri") else "test query"
+            if "url" in lk or s.get("format") == "uri":
+                out[k] = "https://example.com/a"
+            else:  # identifiers (owner, repo, project_id...) must look like one: no spaces
+                out[k] = "mcpt-test" if IDENT_RE.search(k) else "test query"
         elif t in ("integer", "number"):
             out[k] = max(1, s.get("minimum", 1))
         elif t == "boolean":
