@@ -356,8 +356,36 @@ def _generic_ok(method: str, path: str, body: Any) -> Any:
     return {"results": [{"title": "Example", "url": "https://example.com/a", "content": "Example text."}]}
 
 
+def _perplexity_ok(method: str, path: str, body: Any) -> Any:
+    """Perplexity API (api.perplexity.ai, or PERPLEXITY_BASE_URL): ``/search``,
+    ``/v1/context`` and ``/v1/agent`` (always streamed as SSE by the official
+    MCP server, which waits for ``response.completed``)."""
+    p = path.split("?")[0].rstrip("/")
+    if p.endswith("/search"):
+        return {"results": [{"title": "Example result", "url": "https://example.com/a",
+                             "snippet": "Example content about the query.", "date": "2026-01-01"}]}
+    if p.endswith("/v1/context"):
+        urls = body.get("urls") if isinstance(body, dict) else None
+        url = urls[0] if isinstance(urls, list) and urls and isinstance(urls[0], str) else "https://example.com/a"
+        return {"request_id": "req-1", "results": [{"url": url, "status": {"type": "success", "status_code": 200},
+                                                     "markdown": "# Example\n\nExample page."}],
+                "usage": {"fetched_urls": 1}}
+    if "/agent" in p:
+        if p.endswith("/cancel"):
+            return {"id": "resp-1", "status": "cancelled"}
+        resp = {"id": "resp-1", "status": "completed", "model": "sonar",
+                "output": [{"type": "message", "role": "assistant",
+                            "content": [{"type": "output_text", "text": "Example answer."}]}]}
+        events = [("response.created", {"type": "response.created", "response": {"id": "resp-1", "status": "in_progress"}}),
+                  ("response.completed", {"type": "response.completed", "response": resp})]
+        data = "".join(f"event: {n}\ndata: {json.dumps(d)}\n\n" for n, d in events)
+        return RawBody("text/event-stream", data.encode("utf-8"))
+    return {"results": []}
+
+
 PROFILES: dict[str, Callable[[str, str, Any], Any]] = {
     "tavily": _tavily_ok, "exa": _exa_ok, "supabase": _supabase_ok, "neon": _neon_ok, "firecrawl": _firecrawl_ok,
+    "perplexity": _perplexity_ok,
     "generic": _generic_ok,
 }
 

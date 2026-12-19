@@ -318,3 +318,20 @@ def test_firecrawl_profile_and_crawl_status_next_loop(api):
     path = first.split(f":{data}", 1)[1]
     assert json.loads(_get(data, path)[1])["next"] == first
     _configure(ctl, "ok", profile="tavily")
+
+
+def test_perplexity_profile(api):
+    # Search and Context answer JSON; the Agent API answers an SSE stream that
+    # ends with ``response.completed``.
+    data, ctl = api
+    _configure(ctl, "ok", profile="perplexity")
+    st, body, _ = _post(data, "/search", {"query": "q"})
+    assert st == 200 and json.loads(body)["results"][0]["url"]
+    st, body, _ = _post(data, "/v1/context", {"urls": ["https://example.com/x"]})
+    res = json.loads(body)["results"][0]
+    assert res["url"] == "https://example.com/x" and res["status"]["type"] == "success"
+    st, body, headers = _post(data, "/v1/agent", {"input": [], "stream": True})
+    assert st == 200 and "text/event-stream" in headers.get("Content-Type", "")
+    events = [json.loads(line[5:]) for line in body.decode().splitlines() if line.startswith("data:")]
+    assert events[-1]["type"] == "response.completed"
+    _configure(ctl, "ok", profile="tavily")
