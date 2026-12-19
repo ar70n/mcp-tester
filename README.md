@@ -218,13 +218,28 @@ cursor and keeps pointing at the same page) a server that keeps following the
 pointer: more than 50 requests to one path is reported as
 `unbounded-pagination`.
 
-Profiles (`--profile tavily|exa|supabase|neon|firecrawl|perplexity|generic`) give plausible answers per
+Profiles (`--profile tavily|exa|supabase|neon|firecrawl|perplexity|generic`, or `openapi` with `--openapi`) give plausible answers per
 endpoint so that the control scenario (`ok`) exercises the happy path; tools
 that need real arguments get them from `--tool-args FILE`
 (`{"tool": {"arg": value}}`). Servers that speak Streamable HTTP and take the
 key per request run with `--http-port PORT` (exported to the server as `PORT`)
 and `--header 'Authorization: Bearer {secret}'`, where `{secret}` becomes the
 canary; each scenario gets a fresh container.
+
+Without a hand-written profile, `--openapi SPEC` (a file or URL of the
+vendor's OpenAPI 3.x document) builds the control answer of every operation
+from the vendor's own description: the documented example when there is one,
+otherwise a plain instance of the success response's schema (`$ref`s,
+`allOf`/`oneOf`, formats and enums followed; recursive schemas cut at the
+cycle). Requests are matched to the operation whose path template fits best,
+whatever base path comes before it, and every scenario then works from that
+answer:
+
+```sh
+mcp-tester upstream --image my-sentry-mcp --cmd "sentry-mcp mcp" \
+  --openapi https://raw.githubusercontent.com/getsentry/sentry-api-schema/main/openapi-derefed.json \
+  --host sentry.io --host us.sentry.io --secret-env SENTRY_AUTH_TOKEN
+```
 
 ## Testing intermediaries (proxies, bridges, gateways)
 

@@ -312,11 +312,18 @@ def cmd_upstream(a) -> int:
         headers[hname.strip()] = value.strip()
     if secret is None and any("{secret}" in v for v in headers.values()):
         secret = a.secret_prefix + "MCPTCANARY" + _secrets.token_hex(12)
-    cfg = UpstreamConfig(image=a.image, command=shlex.split(a.cmd), profile=a.profile, env=env, secret=secret,
+    profile, openapi_routes = a.profile, None
+    if a.openapi:
+        from .upstream.openapi import load_spec, routes
+        openapi_routes = routes(load_spec(a.openapi))
+        if profile == "generic":
+            profile = "openapi"
+    cfg = UpstreamConfig(image=a.image, command=shlex.split(a.cmd), profile=profile, env=env, secret=secret,
                          hosts=list(a.host), base_url_env=dict(a.base_url_env), scenarios=a.scenario or None,
                          tools=a.tool or None, exclude_tools=list(a.exclude_tool), tool_args=tool_args,
                          hang_timeout=a.hang_timeout, memory=a.docker_memory, extra_docker=list(a.docker_arg),
-                         http_port=a.http_port, http_path=a.path, headers=headers)
+                         http_port=a.http_port, http_path=a.path, headers=headers,
+                         openapi_routes=openapi_routes, openapi_source=a.openapi)
     try:
         results = run_all(cfg, Path(a.out))
     finally:
@@ -369,7 +376,9 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--image", required=True, help="Docker image of the server under test")
     up.add_argument("--cmd", required=True, help="stdio command inside the image")
     up.add_argument("--profile", default="generic", help="fake API profile for plausible answers "
-                    "(tavily, exa, supabase, neon, firecrawl, perplexity, generic)")
+                    "(tavily, exa, supabase, neon, firecrawl, perplexity, openapi, generic)")
+    up.add_argument("--openapi", metavar="SPEC", help="OpenAPI 3.x document (file or URL) of the vendor API: "
+                    "the control answer of each operation is generated from it (profile openapi)")
     up.add_argument("--host", action="append", default=[], metavar="NAME",
                     help="vendor host name to impersonate (DNS alias + TLS certificate), repeatable")
     up.add_argument("--base-url-env", action="append", type=_kv, default=[], metavar="VAR=URL",
