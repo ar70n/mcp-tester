@@ -156,10 +156,12 @@ def minimal_args(schema: dict, overrides: dict | None = None) -> dict:
         elif t == "array":
             it = (s.get("items") or {}).get("type")
             out[k] = ["https://example.com/a"] if it == "string" else []
-        elif t == "object":
+        elif t == "object" and not s.get("properties"):
             out[k] = {}
-        else:
-            out[k] = "test"
+        else:  # an object with properties, or no type (anyOf, oneOf, $ref...): a plausible instance
+            from .openapi import example_for
+            value = example_for(s, schema)
+            out[k] = "test" if value is None else value
     out.update(overrides or {})
     return out
 
@@ -263,6 +265,12 @@ class UpstreamConfig:
     # (see upstream/openapi.py), and where they came from.
     openapi_routes: list[dict] | None = None
     openapi_source: str | None = None
+    # Audit pass (upstream/audit.py): operations of the OpenAPI document for
+    # the spec checks; read_only: every tool must keep from writing.
+    audit: bool = True
+    openapi_ops: list | None = None
+    read_only: bool = False
+    audit_problems: int = 0  # set by run_all
 
 
 def _target(cfg: UpstreamConfig, ca: Path, idx: int) -> tuple[Target, str]:
@@ -297,7 +305,7 @@ def shlex_join(argv: list[str]) -> str:
 
 
 def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx: int,
-                 log=print) -> ScenarioResult:
+                 log=print, offline: set[str] | None = None) -> ScenarioResult:
     category, expect, _ = fakeapi.SCENARIOS[scenario]
     api.configure(scenario, cfg.profile)
     target, name = _target(cfg, api.ca, idx)
@@ -346,6 +354,8 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
                 else:
                     c = CallResult(tname, args, "invalid", dt, m.summary(300), len(raw))
             evaluate(c, raw, expect, category, cfg.secret)
+            if offline and tname in offline:  # never calls the API: API faults cannot reach it
+                c.problems = [p for p in c.problems if p[0] != "silent-failure"]
             calls.append(c)
         alive, _ = conn.liveness(timeout=10)
         status = conn.status().describe()
@@ -415,27 +425,64 @@ def run_all(cfg: UpstreamConfig, out: Path, log=print) -> list[ScenarioResult]:
     if cfg.openapi_routes is not None:
         api.control("POST", "/openapi", {"routes": cfg.openapi_routes})
     results = []
+    audit_calls: list = []
     try:
+        if cfg.audit:
+            audit_calls = run_audit_pass(cfg, api, log=log)
+        from .audit import offline_tools
+        offline = offline_tools(audit_calls)
         for i, s in enumerate(names):
-            results.append(run_scenario(cfg, api, s, i, log=log))
+            results.append(run_scenario(cfg, api, s, i, log=log, offline=offline))
     finally:
         api.stop()
         shutil.rmtree(work, ignore_errors=True)
-    write(cfg, results, out)
+    write(cfg, results, out, audit_calls)
+    cfg.audit_problems = sum(len(c.problems) for c in audit_calls)
     return results
 
 
+def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> list:
+    """The tools one at a time against the control answers (see audit.py)."""
+    from .audit import AuditCall, run_audit
+    api.configure("ok", cfg.profile)
+    target, name = _target(cfg, api.ca, 999)
+    conn = None
+    try:
+        conn = target.connect(era="legacy")
+        if conn.initialize_response is None or conn.initialize_response.kind != "response":
+            log(f"[audit] initialize failed: {conn.status().describe()}")
+            return []
+        tools, _, _ = conn.list_all("tools/list", "tools")
+        selected = [t for t in tools if (cfg.tools is None or t.get("name") in cfg.tools)
+                    and t.get("name") not in cfg.exclude_tools]
+        return run_audit(conn, api, selected, cfg.tool_args, min(cfg.hang_timeout, 30.0), cfg.read_only,
+                         cfg.openapi_ops or [], cfg.secret, minimal_args, log=log)
+    except Exception as e:  # the audit must not stop the scenarios
+        log(f"[audit] harness error: {type(e).__name__}: {e}")
+        return [AuditCall("*", "plain", {}, "harness", [], [("harness", f"{type(e).__name__}: {e}")])]
+    finally:
+        if conn is not None:
+            conn.close()
+        if target.http is not None:
+            from ..transport.http import stop_server
+            stop_server(target.http)
+        docker_kill(name)
+
+
 # ------------------------------------------------------------------ report
-SEVERITY = {"crash": 0, "hang": 1, "secret-leak": 1, "unbounded-pagination": 1, "key-on-redirect": 2, "internals": 3,
+SEVERITY = {"crash": 0, "hang": 1, "secret-leak": 1, "unbounded-pagination": 1, "readonly-write": 1,
+            "path-injection": 1, "key-on-redirect": 2, "key-in-url": 2, "annotation-mismatch": 3,
+            "spec-mismatch": 3, "unknown-endpoint": 7, "internals": 3,
             "protocol-error": 4, "silent-failure": 5, "unbounded": 5, "invalid": 2, "harness": 9}
 
 
-def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path) -> None:
+def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_calls: list | None = None) -> None:
     from ..report.writers import redact
     out.mkdir(parents=True, exist_ok=True)
     data = {"image": cfg.image, "command": cfg.command, "profile": cfg.profile, "hosts": cfg.hosts,
             "openapi": cfg.openapi_source,
             "base_url_env": cfg.base_url_env, "hang_timeout": cfg.hang_timeout,
+            "audit": [c.to_dict() for c in audit_calls or []],
             "scenarios": [r.to_dict() for r in results]}
     text = json.dumps(data, indent=1, ensure_ascii=True)  # lone surrogates from the API stay escaped
     if cfg.secret:
@@ -469,7 +516,17 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path) -> None
         for c in r.calls:
             for k, d in c.problems:
                 findings.append((SEVERITY.get(k, 8), k, r.scenario, c.tool, d))
+    for c in audit_calls or []:
+        for k, d in c.problems:
+            findings.append((SEVERITY.get(k, 8), k, f"audit/{c.round}", c.tool, d))
     findings.sort()
+    if audit_calls:
+        from .audit import offline_tools
+        off = sorted(offline_tools(audit_calls))
+        reached = sorted({c.tool for c in audit_calls if c.round == "plain" and c.requests})
+        offline_list = ", ".join(off) if off else "none"
+        lines += ["", "## Audit (one tool at a time, control answers)", "",
+                  f"- tools that reached the API: {len(reached)}; answered without calling it: {offline_list}"]
     lines += ["", "## Violations", ""]
     if not findings:
         lines.append("None.")
