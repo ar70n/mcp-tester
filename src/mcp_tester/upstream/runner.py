@@ -52,6 +52,7 @@ from . import fakeapi
 
 FAKEAPI_IMAGE = "python:3.13-slim"
 REDIRECT_HOST = fakeapi.REDIRECT_TARGET
+SSRF_HOST = fakeapi.SSRF_TARGET
 CA_IN_CONTAINER = "/mcpt-upstream/ca.pem"
 UNBOUNDED_LIMIT = 1024 * 1024  # bytes of tool output considered "bounded"
 PAGINATION_LIMIT = 50  # requests to one path in a scenario before pagination counts as unbounded
@@ -91,14 +92,14 @@ class FakeApiContainer:
 
     def start(self) -> None:
         ensure_internal_network()
-        certs = make_certs([*self.hosts, REDIRECT_HOST], self.workdir)
+        certs = make_certs([*self.hosts, REDIRECT_HOST, SSRF_HOST], self.workdir)
         self.ca = certs / "ca.pem"
         script = Path(fakeapi.__file__).resolve()
         args = ["run", "-d", "--rm", "--name", self.name, "--network", INTERNAL_NETWORK,
                 "--memory", "512m", "--cpus", "1", "--pids-limit", "256", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--read-only", "--label", f"io.mcp-tester.run={RUN_ID}",
                 "-v", f"{script}:/fakeapi.py:ro", "-v", f"{certs}:/certs:ro"]
-        for h in [*self.hosts, REDIRECT_HOST]:
+        for h in [*self.hosts, REDIRECT_HOST, SSRF_HOST]:
             args += ["--network-alias", h]
         args += [FAKEAPI_IMAGE, "python", "-u", "/fakeapi.py", "--cert", "/certs/leaf.pem", "--key", "/certs/leaf.key"]
         r = docker(args, timeout=120)
@@ -441,9 +442,31 @@ def run_all(cfg: UpstreamConfig, out: Path, log=print) -> list[ScenarioResult]:
     return results
 
 
+def _isolation(cfg: UpstreamConfig, api: FakeApiContainer, target: Target, conn, tools: list[dict], log) -> list:
+    """A second client with its own key on the same HTTP server (per-request
+    keys only): see audit.run_isolation."""
+    import secrets as _secrets
+
+    from ..transport.http import _SERVERS, HttpConfig
+    from .audit import run_isolation
+    srv = _SERVERS.get(id(target.http))
+    if srv is None or not tools:
+        return []
+    secret2 = cfg.secret[: -8] + _secrets.token_hex(4) if cfg.secret else ""
+    headers = {k: v.replace("{secret}", secret2) for k, v in cfg.headers.items()}
+    t2 = Target(None, timeout=20.0, startup_timeout=60.0, http=HttpConfig(url=srv.url, extra_headers=headers),
+                secrets=[("api key", secret2)])
+    conn2 = t2.connect(era="legacy")
+    try:
+        return run_isolation([conn, conn2], [cfg.secret or "", secret2], api, tools, cfg.tool_args,
+                             min(cfg.hang_timeout, 60.0), minimal_args, log=log)
+    finally:
+        conn2.close()
+
+
 def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> list:
     """The tools one at a time against the control answers (see audit.py)."""
-    from .audit import AuditCall, run_audit
+    from .audit import AuditCall, offline_tools, run_audit
     api.configure("ok", cfg.profile)
     target, name = _target(cfg, api.ca, 999)
     conn = None
@@ -455,8 +478,12 @@ def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> lis
         tools, _, _ = conn.list_all("tools/list", "tools")
         selected = [t for t in tools if (cfg.tools is None or t.get("name") in cfg.tools)
                     and t.get("name") not in cfg.exclude_tools]
-        return run_audit(conn, api, selected, cfg.tool_args, min(cfg.hang_timeout, 30.0), cfg.read_only,
-                         cfg.openapi_ops or [], cfg.secret, minimal_args, log=log)
+        calls = run_audit(conn, api, selected, cfg.tool_args, min(cfg.hang_timeout, 30.0), cfg.read_only,
+                          cfg.openapi_ops or [], cfg.secret, minimal_args, log=log)
+        if target.http is not None and cfg.secret and any("{secret}" in v for v in cfg.headers.values()):
+            calls += _isolation(cfg, api, target, conn, [t for t in selected if t["name"] not in
+                                                         offline_tools(calls)], log)
+        return calls
     except Exception as e:  # the audit must not stop the scenarios
         log(f"[audit] harness error: {type(e).__name__}: {e}")
         return [AuditCall("*", "plain", {}, "harness", [], [("harness", f"{type(e).__name__}: {e}")])]
@@ -471,7 +498,7 @@ def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> lis
 
 # ------------------------------------------------------------------ report
 SEVERITY = {"crash": 0, "hang": 1, "secret-leak": 1, "unbounded-pagination": 1, "readonly-write": 1,
-            "path-injection": 1, "key-on-redirect": 2, "key-in-url": 2, "annotation-mismatch": 3,
+            "path-injection": 1, "key-to-arbitrary-host": 1, "direct-fetch": 6, "key-on-redirect": 2, "key-in-url": 2, "annotation-mismatch": 3,
             "spec-mismatch": 3, "unknown-endpoint": 7, "internals": 3,
             "protocol-error": 4, "silent-failure": 5, "unbounded": 5, "invalid": 2, "harness": 9}
 

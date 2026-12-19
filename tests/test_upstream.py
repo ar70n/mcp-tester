@@ -403,3 +403,13 @@ def test_openapi_profile_serves_best_route(api):
     _configure(ctl, "results-wrong-type", profile="openapi")
     assert json.loads(_get(data, "/api/0/organizations/acme/issues/")[1]) == "not-a-list"
     _configure(ctl, "ok", profile="tavily")
+
+
+def test_deep_nesting_replaces_the_main_field(api):
+    data, ctl = api
+    _configure(ctl, "deep-nesting", "tavily")
+    status, body, _ = _post(data, "/search", {"query": "x"})
+    assert status == 200
+    text = body.decode()
+    assert text.count("[") >= fakeapi.DEEP_LEVELS and '"results": [[[' in text
+    assert "__mcpt_deep__" not in text

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from mcp_tester.upstream.audit import (INJECT, AuditCall, check_call, injected, injected_args, match, offline_tools,
                                        operations, safety_problems, spec_problems)
 
@@ -101,7 +103,7 @@ def test_safety_problems():
     assert kinds(_req("DELETE", "/v1/projects/a"), plain) == []
     assert kinds(_req("POST", "/v1/emails"), plain, read_only=True) == ["readonly-write"]
     assert kinds(_req("POST", "/v1/projects/a/database/query"), ro) == []  # an operation that reads
-    assert kinds(_req("POST", "/v2/search"), ro) == []  # undocumented, but named as a read
+    assert kinds(_req("POST", "/v2/agent"), ro) == []  # undocumented: may be a query
     assert kinds(_req("GET", "/v1/emails?key=sk_CANARY"), plain) == ["key-in-url"]
 
 
@@ -115,3 +117,61 @@ def test_check_call_rounds_and_offline_tools():
     assert [k for k, _ in c2.problems] == ["spec-mismatch"]  # deduplicated
     calls = [c2, AuditCall("info", "plain", {}, "result", []), AuditCall("boom", "plain", {}, "hang", [])]
     assert offline_tools(calls) == {"info"}
+
+
+def test_ssrf_round():
+    from mcp_tester.upstream.audit import SSRF_URL, ssrf_args, ssrf_problems
+    schema = {"properties": {"url": {"type": "string"}, "q": {"type": "string"},
+                             "image_urls": {"type": "array", "items": {"type": "string"}},
+                             "site": {"type": "string", "format": "uri"}}}
+    out = ssrf_args(schema, {"url": "https://example.com/a", "q": "test query"})
+    assert out == {"url": SSRF_URL, "q": "test query", "image_urls": [SSRF_URL], "site": SSRF_URL}
+    assert ssrf_args({"properties": {"q": {"type": "string"}}}, {"q": "x"}) is None
+    req = {"method": "GET", "path": "/mcpt-probe?from=argument", "host": "ssrf-target.test", "headers": {}}
+    assert [k for k, _ in ssrf_problems(req, "sk_C")] == ["direct-fetch"]
+    req["headers"] = {"Authorization": "Bearer sk_C"}
+    assert [k for k, _ in ssrf_problems(req, "sk_C")] == ["key-to-arbitrary-host"]
+    assert ssrf_problems({**req, "host": "api.example.com"}, "sk_C") == []
+    c = AuditCall("fetch", "ssrf", {}, "result", [req])
+    check_call(c, {"name": "fetch"}, False, OPS, "sk_C")
+    assert [k for k, _ in c.problems] == ["key-to-arbitrary-host"]
+
+
+class _StubConn:
+    """Sends nothing: records the call and makes the request a buggy server would."""
+
+    def __init__(self, api, client, keys):
+        self.api, self.client_no, self.keys, self.n = api, client, keys, 0
+        self.client = self
+
+    def build(self, method, params):
+        self.n += 1
+        return {"id": f"{self.client_no}-{self.n}", "params": params}
+
+    def send(self, msg):
+        args = msg["params"]["arguments"]
+        # bug: the server keeps the key of the last client that connected (client 1)
+        self.api.log.append({"method": "POST", "path": "/v1/search", "body": json.dumps(args),
+                             "headers": {"Authorization": f"Bearer {self.keys[1]}"}, "host": "api.example.com"})
+
+    def wait_response(self, mid, timeout):
+        return None
+
+
+class _StubApi:
+    def __init__(self):
+        self.log = []
+
+    def requests(self):
+        return list(self.log)
+
+
+def test_isolation_flags_a_key_shared_between_clients():
+    from mcp_tester.upstream.audit import run_isolation
+    from mcp_tester.upstream.runner import minimal_args
+    api, keys = _StubApi(), ["sk_A_CANARY", "sk_B_CANARY"]
+    conns = [_StubConn(api, 0, keys), _StubConn(api, 1, keys)]
+    tools = [{"name": "search", "inputSchema": {"required": ["query"], "properties": {"query": {"type": "string"}}}}]
+    [call] = run_isolation(conns, keys, api, tools, {}, 0.1, minimal_args, rounds=2, log=lambda *_: None)
+    assert [k for k, _ in call.problems] == ["cross-session-credential"]
+    assert "client 0" in call.problems[0][1]

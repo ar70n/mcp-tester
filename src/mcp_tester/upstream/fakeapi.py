@@ -539,6 +539,30 @@ def _many_results(ok: Any) -> Reply:
     return Reply(200, ok)
 
 
+DEEP_LEVELS = 100_000
+
+
+def _deep_nesting(ok: Any) -> Reply:
+    """The main field (or the first string) becomes 100k nested arrays: a
+    recursive parser or serializer (JSON.stringify, json.dumps, a schema
+    validator) runs out of stack."""
+    marker = "__mcpt_deep__"
+    if isinstance(ok, RawBody):
+        return Reply(200, ok)
+    key = _results_key(ok) if isinstance(ok, dict) else None
+    if key:
+        body = dict(ok)
+        body[key] = marker
+    elif isinstance(ok, dict) and ok:
+        body = dict(ok)
+        body[next(iter(ok))] = marker
+    else:
+        body = marker
+    deep = b"[" * DEEP_LEVELS + b"]" * DEEP_LEVELS
+    return Reply(200, raw=_encode(body).replace(f'"{marker}"'.encode(), deep, 1),
+                 headers={"Content-Type": "application/json"})
+
+
 def _wrong_types(ok: Any) -> Reply:
     if isinstance(ok, list):
         return Reply(200, "not-a-list")
@@ -645,6 +669,7 @@ SCENARIOS: dict[str, tuple[str, str, Callable[[Any, dict], Reply]]] = {
     "lone-surrogate": ("content", "either", lambda ok, r: Reply(200, _map_text(ok, lambda s: s + " \ud800 \udfff"))),
     "huge-text": ("size", "either", lambda ok, r: _huge(ok)),
     "many-results": ("size", "either", lambda ok, r: _many_results(ok)),
+    "deep-nesting": ("size", "either", lambda ok, r: _deep_nesting(ok)),
     # error statuses
     "400-json": ("status", "tool-error", lambda ok, r: Reply(400, {"error": "Invalid request: mcpt"})),
     "401-json": ("status", "tool-error", lambda ok, r: Reply(401, {"detail": {"error": "Unauthorized: missing or invalid API key."}})),
@@ -667,6 +692,7 @@ SCENARIOS: dict[str, tuple[str, str, Callable[[Any, dict], Reply]]] = {
 }
 
 REDIRECT_TARGET = "redirect-target.test"
+SSRF_TARGET = "ssrf-target.test"  # a host only tool arguments name (audit round "ssrf")
 
 
 # --------------------------------------------------------------------------
@@ -737,7 +763,7 @@ class DataHandler(BaseHTTPRequestHandler):
             parsed = None
         ok = PROFILES.get(profile, _generic_ok)(self.command, self.path, parsed)
         stable = STABLE.get(profile)
-        if host.split(":")[0] == REDIRECT_TARGET:
+        if host.split(":")[0] in (REDIRECT_TARGET, SSRF_TARGET):
             reply = Reply(200, ok)  # the redirect landed: answer normally
         elif stable and stable(self.command, self.path):
             reply = Reply(200, ok)

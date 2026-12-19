@@ -17,8 +17,8 @@ Properties checked per request (the operation is looked up in the vendor's
 OpenAPI document when ``--openapi`` is given):
 
 * ``readonly-write``: a tool annotated ``readOnlyHint: true`` (or any tool,
-  with ``--read-only``) sent PUT, PATCH, DELETE, or a POST to an operation
-  that does not read (search, query, list...);
+  with ``--read-only``) sent PUT, PATCH, DELETE, or a POST to a documented
+  operation that does not read (search, query, list...);
 * ``annotation-mismatch``: a tool annotated ``destructiveHint: false`` sent
   DELETE;
 * ``path-injection``: a tool argument changed the request path or added a
@@ -31,6 +31,13 @@ OpenAPI document when ``--openapi`` is given):
   JSON body that does not validate, or a path or query value that is the
   string ``undefined``, ``null``, ``NaN`` or ``[object Object]``;
 * ``unknown-endpoint`` (informational): no operation in the document matches.
+
+A third round sets URL arguments to :data:`SSRF_URL`, a host that only the
+argument names (the fake API answers for it). The server fetching it itself
+is ``direct-fetch`` (informational: fine for a fetch tool, a server-side
+request forgery surface otherwise); sending the API key along with it is
+``key-to-arbitrary-host``: the model, or a prompt injection, can make the
+server hand its credential to any host.
 """
 
 from __future__ import annotations
@@ -46,6 +53,10 @@ from typing import Any
 from .openapi import METHODS, _resolve
 
 INJECT = "mcptinj/../../mcptesc?mcptq=1#f"
+SSRF_HOST = "ssrf-target.test"
+SSRF_URL = f"https://{SSRF_HOST}/mcpt-probe?from=argument"
+URL_LIKE = re.compile(r"(url|uri|link|href|endpoint|webhook|callback|image|file|src|source|next|location)s?$",
+                      re.IGNORECASE)
 JS_JUNK = ("undefined", "null", "NaN", "[object Object]")
 # A POST to an operation whose id, summary or path says it reads is not a write.
 READ_WORDS = re.compile(r"search|query|list|get|retrieve|find|count|preview|validate|lookup|fetch|read|answer|"
@@ -250,10 +261,10 @@ def safety_problems(req: dict, tool: dict, read_only: bool, ops: list[Operation]
     if claims is None:
         return out
     if method == "POST":
+        # Without a documented operation a POST may as well be a query
+        # (search, agent, completion...): only the document can tell.
         op, same = match(ops, method, req["path"]) if ops else (None, False)
-        reads = op.reads if (op is not None and same) else bool(
-            READ_WORDS.search(req["path"].split("?")[0].rsplit("/", 1)[-1]))
-        if reads:
+        if op is None or not same or op.reads:
             return out
     detail = f"{where}"
     if ops:
@@ -265,9 +276,9 @@ def safety_problems(req: dict, tool: dict, read_only: bool, ops: list[Operation]
 
 
 # ------------------------------------------------------------ arguments
-def injected_args(schema: dict, args: dict) -> dict | None:
+def injected_args(schema: dict, args: dict, value: str = INJECT) -> dict | None:
     """``args`` with every free-text string argument (and optional id-like
-    ones) set to :data:`INJECT`; None when the tool takes no such argument."""
+    ones) set to ``value``; None when the tool takes no such argument."""
     props = schema.get("properties") or {}
     out = copy.deepcopy(args)
     changed = False
@@ -281,15 +292,53 @@ def injected_args(schema: dict, args: dict) -> dict | None:
             continue
         if ((name in out and isinstance(out[name], str) and not out[name].startswith("http"))
                 or (name not in out and ID_LIKE.search(name))):
-            out[name] = INJECT
+            out[name] = value
             changed = True
     return out if changed else None
+
+
+def ssrf_args(schema: dict, args: dict) -> dict | None:
+    """``args`` with every URL-like string (or string array) argument set to
+    :data:`SSRF_URL`; None when the tool takes none."""
+    props = schema.get("properties") or {}
+    out = copy.deepcopy(args)
+    changed = False
+    for name, s in props.items():
+        if not isinstance(s, dict) or "enum" in s or "const" in s:
+            continue
+        t = s.get("type")
+        if isinstance(t, list):
+            t = next((x for x in t if x != "null"), None)
+        urlish = s.get("format") in ("uri", "url", "uri-reference") or bool(URL_LIKE.search(name))
+        current = out.get(name)
+        if t == "string" and (urlish or (isinstance(current, str) and current.startswith("http"))):
+            out[name] = SSRF_URL
+            changed = True
+        elif t == "array" and (s.get("items") or {}).get("type") == "string" and (
+                urlish or (isinstance(current, list) and current and str(current[0]).startswith("http"))):
+            out[name] = [SSRF_URL]
+            changed = True
+    return out if changed else None
+
+
+def ssrf_problems(req: dict, secret: str | None) -> list[tuple[str, str]]:
+    if req.get("host", "").split(":")[0] != SSRF_HOST:
+        return []
+    where = f"{req['method']} {req.get('scheme', 'https')}://{SSRF_HOST}{req['path'][:200]}"
+    headers = json.dumps(req.get("headers") or {})
+    if secret and (secret in headers or secret in (req.get("body") or "") or secret in req["path"]):
+        return [("key-to-arbitrary-host", f"{where}: the API key was sent to a host taken from a tool argument")]
+    auth = [k for k in (req.get("headers") or {}) if k.lower() in ("authorization", "x-api-key", "api-key", "cookie")]
+    if auth:
+        return [("key-to-arbitrary-host", f"{where}: credential header(s) {', '.join(auth)} sent to a host taken "
+                                          f"from a tool argument")]
+    return [("direct-fetch", f"{where}: the server itself fetched a URL from a tool argument")]
 
 
 @dataclass
 class AuditCall:
     tool: str
-    round: str  # plain | inject
+    round: str  # plain | inject | ssrf | isolation
     args: dict
     outcome: str
     requests: list[dict]
@@ -304,11 +353,15 @@ class AuditCall:
 def check_call(call: AuditCall, tool: dict, read_only: bool, ops: list[Operation], secret: str | None) -> None:
     seen = set()
     for r in call.requests:
-        found = safety_problems(r, tool, read_only, ops, secret)
-        if call.round == "plain":
-            found += spec_problems(r, ops)
+        if call.round == "ssrf":
+            found = ssrf_problems(r, secret)
+        elif r.get("host", "").split(":")[0] == SSRF_HOST:
+            found = []
+        elif call.round == "plain":
+            found = safety_problems(r, tool, read_only, ops, secret) + spec_problems(r, ops)
         else:
-            how = injected(r["path"])
+            found = safety_problems(r, tool, read_only, ops, secret)
+            how = injected(r["path"]) if call.round == "inject" else None
             if how:
                 found.append(("path-injection", f"{r['method']}: {how}"))
         for p in found:
@@ -333,6 +386,11 @@ def run_audit(conn, api, tools: list[dict], tool_args: dict, timeout: float, rea
         inj = injected_args(schema, minimal_args(schema, tool_args.get(t["name"])))
         if inj is not None:
             plans.append((t, "inject", inj))
+    for t in tools:
+        schema = t.get("inputSchema") or {}
+        probe = ssrf_args(schema, minimal_args(schema, tool_args.get(t["name"])))
+        if probe is not None:
+            plans.append((t, "ssrf", probe))
     seen = len(api.requests())
     for t, rnd, args in plans:
         msg = conn.build("tools/call", {"name": t["name"], "arguments": args})
@@ -356,6 +414,56 @@ def run_audit(conn, api, tools: list[dict], tool_args: dict, timeout: float, rea
     n = sum(len(c.problems) for c in calls)
     log(f"[audit] {len(calls)} calls, {n} problems")
     return calls
+
+
+def run_isolation(conns: list, secrets: list[str], api, tools: list[dict], tool_args: dict, timeout: float,
+                  minimal_args, rounds: int = 3, log=print) -> list[AuditCall]:
+    """Two clients of one HTTP server, each with its own API key, call the
+    same tools at the same time; each call carries a marker of its client in
+    its string arguments. A request to the API that carries one client's
+    marker and the other client's key is ``cross-session-credential``: a
+    key (or the session holding it) leaks between users of the server."""
+    plans = []
+    for t in tools:
+        schema = t.get("inputSchema") or {}
+        base = minimal_args(schema, tool_args.get(t["name"]))
+        if injected_args(schema, base, "x") is not None:
+            plans.append((t, schema, base))
+    pending = []
+    seen = len(api.requests())
+    for r in range(rounds):
+        for t, schema, base in plans:
+            for ci, conn in enumerate(conns):
+                marker = f"mcptses{ci}r{r}"
+                args = injected_args(schema, base, marker)
+                msg = conn.build("tools/call", {"name": t["name"], "arguments": args})
+                conn.send(msg)
+                pending.append((conn, msg["id"]))
+    deadline = time.monotonic() + timeout
+    for conn, mid in pending:
+        conn.client.wait_response(mid, max(0.1, deadline - time.monotonic()))
+    time.sleep(0.5)
+    reqs = api.requests()[seen:]
+    problems: list[tuple[str, str]] = []
+    attributed = 0
+    for req in reqs:
+        text = req["path"] + " " + (req.get("body") or "")
+        owners = {ci for ci in range(len(conns)) if f"mcptses{ci}r" in text}
+        if len(owners) != 1:
+            continue
+        owner = owners.pop()
+        attributed += 1
+        headers = json.dumps(req.get("headers") or {})
+        for other, key in enumerate(secrets):
+            if other != owner and key in headers + text:
+                problems.append(("cross-session-credential",
+                                 f"{req['method']} {req['path'].split('?')[0][:150]}: a call of client {owner} reached "
+                                 f"the API with the key of client {other}"))
+                break
+    call = AuditCall("*", "isolation", {"clients": len(conns), "tools": len(plans), "rounds": rounds},
+                     f"{attributed} attributable requests", reqs, list(dict.fromkeys(problems)))
+    log(f"[isolation] {len(pending)} calls, {attributed} attributable requests, {len(call.problems)} problems")
+    return [call]
 
 
 def offline_tools(calls: list[AuditCall]) -> set[str]:
