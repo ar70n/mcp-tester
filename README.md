@@ -218,7 +218,7 @@ cursor and keeps pointing at the same page) a server that keeps following the
 pointer: more than 50 requests to one path is reported as
 `unbounded-pagination`.
 
-Profiles (`--profile tavily|exa|supabase|neon|generic`) give plausible answers per
+Profiles (`--profile tavily|exa|supabase|neon|firecrawl|perplexity|generic`) give plausible answers per
 endpoint so that the control scenario (`ok`) exercises the happy path; tools
 that need real arguments get them from `--tool-args FILE`
 (`{"tool": {"arg": value}}`). Servers that speak Streamable HTTP and take the
