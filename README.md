@@ -207,7 +207,7 @@ the Internet). `api.vendor.com` is a network alias of a second container
 running `upstream/fakeapi.py`, and the server trusts a throwaway CA through
 `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE`, so the hard-coded HTTPS URL works
 unchanged (`--base-url-env VAR=URL` is enough when the server has a base-URL
-setting). For each of 33 scenarios (malformed or huge bodies, odd status
+setting). For each of 34 scenarios (malformed, huge or deeply nested bodies, odd status
 codes, echoed requests, redirects, stalls, a next-page pointer that never
 advances...) every tool is called once and checked for: crash, hang, a
 JSON-RPC error where the spec expects a tool error (`isError: true`), stack
@@ -249,12 +249,15 @@ and checks what the server sends rather than how it copes:
 
 | Property | Violated when |
 |---|---|
-| `readonly-write` | a tool annotated `readOnlyHint: true` (every tool, with `--read-only`) sends PUT, PATCH, DELETE or a POST to an operation that does not read |
+| `readonly-write` | a tool annotated `readOnlyHint: true` (every tool, with `--read-only`) sends PUT, PATCH, DELETE or a POST to a documented operation that does not read (`--openapi`) |
 | `annotation-mismatch` | a tool annotated `destructiveHint: false` sends DELETE |
 | `path-injection` | a second round sets the tools' string arguments to `mcptinj/../../mcptesc?mcptq=1#f`; the value changed the request path or added a query parameter (it went into the URL unencoded) |
 | `key-in-url` | the API key travels in the URL |
 | `spec-mismatch` | with `--openapi`: a method the path does not have, a missing required query parameter or form field, a JSON body that does not validate against the operation's schema, or a path or query value `undefined`, `null`, `NaN` or `[object Object]` |
 | `unknown-endpoint` | (informational) no operation of the document matches |
+| `direct-fetch` | (informational) a third round sets URL arguments to `https://ssrf-target.test/...`; the server fetched it itself (fine for a fetch tool; a server-side request forgery surface when the server is hosted) |
+| `key-to-arbitrary-host` | ... and sent the API key or an `Authorization`/`Cookie` header along |
+| `cross-session-credential` | HTTP mode with a per-request key (`--header 'Authorization: Bearer {secret}'`): two clients with different keys call the tools at the same time, and a request carrying one client's arguments reached the API with the other's key |
 
 Tools that answered without calling the API are listed in the report and are
 not judged by the fault scenarios. `--no-audit` skips the pass.
