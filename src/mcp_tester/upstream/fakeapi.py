@@ -11,7 +11,9 @@ It listens on three ports:
 * ``--http-port`` (plain HTTP) and ``--https-port`` (TLS, certificate for the
   impersonated host names): the data plane, any method and path;
 * ``--control-port``: ``POST /config {"scenario": ..., "profile": ...}``
-  selects the behaviour and clears the request log; ``GET /requests`` returns
+  selects the behaviour and clears the request log; ``POST /openapi
+  {"routes": [{"method", "template", "body"}]}`` loads the answers of the
+  ``openapi`` profile; ``GET /requests`` returns
   what the server under test sent (headers and body), so the tester can check
   e.g. where the API key went.
 
@@ -27,6 +29,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import re
 import socket
 import ssl
 import threading
@@ -383,7 +386,44 @@ def _perplexity_ok(method: str, path: str, body: Any) -> Any:
     return {"results": []}
 
 
+# Routes uploaded by the runner for ``--openapi`` (control ``POST /openapi``):
+# (method, compiled path template, specificity, body).
+OPENAPI_ROUTES: list[tuple[str, re.Pattern[str], int, Any]] = []
+
+
+def template_regex(template: str) -> re.Pattern[str]:
+    """An OpenAPI path template as a regex matching the end of a request path
+    (the server's base path comes before it); a trailing slash is optional."""
+    parts = re.split(r"(\{[^}/]+\})", template.rstrip("/"))
+    rx = "".join("[^/]+" if p.startswith("{") and p.endswith("}") else re.escape(p) for p in parts)
+    return re.compile("(?:^|.*?)" + rx + "/?$")
+
+
+def set_openapi_routes(routes: list[dict]) -> None:
+    compiled = []
+    for r in routes:
+        literal = len(re.sub(r"\{[^}/]+\}", "", r["template"]))
+        compiled.append((r["method"].upper(), template_regex(r["template"]), literal, r.get("body")))
+    OPENAPI_ROUTES[:] = compiled
+
+
+def _openapi_ok(method: str, path: str, body: Any) -> Any:
+    """Profile ``openapi``: the answer of the operation whose path template
+    matches best (most literal characters; same method first)."""
+    p = path.split("?")[0]
+    best = None
+    for m, rx, literal, answer in OPENAPI_ROUTES:
+        if rx.match(p):
+            key = (m == method.upper(), literal)
+            if best is None or key > best[0]:
+                best = (key, answer)
+    if best is None:
+        return _generic_ok(method, path, body)
+    return copy.deepcopy(best[1]) if best[1] is not None else {}
+
+
 PROFILES: dict[str, Callable[[str, str, Any], Any]] = {
+    "openapi": _openapi_ok,
     "tavily": _tavily_ok, "exa": _exa_ok, "supabase": _supabase_ok, "neon": _neon_ok, "firecrawl": _firecrawl_ok,
     "perplexity": _perplexity_ok,
     "generic": _generic_ok,
@@ -791,6 +831,14 @@ class ControlHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         n = int(self.headers.get("Content-Length") or 0)
+        if self.path.startswith("/openapi"):
+            try:
+                set_openapi_routes(json.loads(self.rfile.read(n) or b"{}")["routes"])
+            except (ValueError, KeyError, TypeError, re.error) as e:
+                self._reply(400, {"error": f"bad routes: {e}"})
+                return
+            self._reply(200, {"ok": True, "routes": len(OPENAPI_ROUTES)})
+            return
         try:
             cfg = json.loads(self.rfile.read(n) or b"{}")
             STATE.configure(cfg.get("scenario", "ok"), cfg.get("profile", "generic"))

@@ -259,6 +259,10 @@ class UpstreamConfig:
     http_port: int | None = None
     http_path: str = "/mcp"
     headers: dict[str, str] = field(default_factory=dict)
+    # --openapi: answers of the ``openapi`` profile, one per operation
+    # (see upstream/openapi.py), and where they came from.
+    openapi_routes: list[dict] | None = None
+    openapi_source: str | None = None
 
 
 def _target(cfg: UpstreamConfig, ca: Path, idx: int) -> tuple[Target, str]:
@@ -408,6 +412,8 @@ def run_all(cfg: UpstreamConfig, out: Path, log=print) -> list[ScenarioResult]:
     work = Path(tempfile.mkdtemp(prefix="mcpt-upstream-"))
     api = FakeApiContainer(cfg.hosts, work)
     api.start()
+    if cfg.openapi_routes is not None:
+        api.control("POST", "/openapi", {"routes": cfg.openapi_routes})
     results = []
     try:
         for i, s in enumerate(names):
@@ -428,6 +434,7 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path) -> None
     from ..report.writers import redact
     out.mkdir(parents=True, exist_ok=True)
     data = {"image": cfg.image, "command": cfg.command, "profile": cfg.profile, "hosts": cfg.hosts,
+            "openapi": cfg.openapi_source,
             "base_url_env": cfg.base_url_env, "hang_timeout": cfg.hang_timeout,
             "scenarios": [r.to_dict() for r in results]}
     text = json.dumps(data, indent=1, ensure_ascii=True)  # lone surrogates from the API stay escaped
@@ -437,7 +444,9 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path) -> None
     tools = sorted({c.tool for r in results for c in r.calls})
     lines = [f"# Fault injection at the API boundary: `{cfg.image}`", "",
              f"- command: `{shlex_join(cfg.command)}`", f"- profile: `{cfg.profile}`; impersonated hosts: "
-             f"{', '.join(cfg.hosts) or '-'}; base URL env: {cfg.base_url_env or '-'}",
+             f"{', '.join(cfg.hosts) or '-'}; base URL env: {cfg.base_url_env or '-'}"
+             + (f"; OpenAPI: `{cfg.openapi_source}` ({len(cfg.openapi_routes or [])} operations)"
+                if cfg.openapi_source else ""),
              f"- hang timeout: {cfg.hang_timeout:.0f}s", "",
              "Legend: `ok` result, `err` tool error (isError), `RPC` JSON-RPC error, `HANG`, `CRASH`; "
              "`!` = property violated.", "",

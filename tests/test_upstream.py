@@ -335,3 +335,71 @@ def test_perplexity_profile(api):
     events = [json.loads(line[5:]) for line in body.decode().splitlines() if line.startswith("data:")]
     assert events[-1]["type"] == "response.completed"
     _configure(ctl, "ok", profile="tavily")
+
+
+SMALL_SPEC = {
+    "openapi": "3.0.3",
+    "paths": {
+        "/organizations/{org}/issues/": {
+            "get": {"responses": {"200": {"content": {"application/json": {
+                "schema": {"type": "array", "items": {"$ref": "#/components/schemas/Issue"}}}}}}},
+        },
+        "/organizations/{org}/issues/{id}/": {
+            "get": {"responses": {"200": {"content": {"application/json": {
+                "example": {"id": "42", "title": "documented"}}}}}},
+            "delete": {"responses": {"204": {"description": "gone"}}},
+        },
+        "/organizations/{org}/issues/stats/": {
+            "get": {"responses": {"200": {"content": {"application/json": {
+                "schema": {"type": "object", "properties": {"count": {"type": "integer", "minimum": 5}}}}}}}},
+        },
+    },
+    "components": {"schemas": {
+        "Issue": {"type": "object", "required": ["id"], "properties": {
+            "id": {"type": "string"},
+            "lastSeen": {"type": "string", "format": "date-time"},
+            "level": {"type": "string", "enum": ["error", "warning"]},
+            "count": {"type": ["integer", "null"]},
+            "assignee": {"nullable": True, "oneOf": [{"$ref": "#/components/schemas/User"}]},
+            "parent": {"$ref": "#/components/schemas/Issue"},
+        }},
+        "User": {"allOf": [{"type": "object", "properties": {"name": {"type": "string"}}},
+                           {"type": "object", "properties": {"email": {"type": "string", "format": "email"}}}]},
+    }},
+}
+
+
+def test_openapi_routes_examples_and_schemas():
+    from mcp_tester.upstream.openapi import routes
+    by = {(r["method"], r["template"]): r["body"] for r in routes(SMALL_SPEC)}
+    issue = by[("GET", "/organizations/{org}/issues/")][0]
+    assert issue["id"] == "example" and issue["lastSeen"] == "2026-01-01T00:00:00Z" and issue["level"] == "error"
+    assert issue["count"] == 1 and issue["assignee"] == {"name": "example", "email": "user@example.com"}
+    assert issue["parent"] is None  # recursive schema: cut at the cycle, not infinite
+    assert by[("GET", "/organizations/{org}/issues/{id}/")] == {"id": "42", "title": "documented"}
+    assert by[("DELETE", "/organizations/{org}/issues/{id}/")] == {}
+    assert by[("GET", "/organizations/{org}/issues/stats/")] == {"count": 5}
+
+
+def test_openapi_template_matching():
+    rx = fakeapi.template_regex("/organizations/{org}/issues/")
+    assert rx.match("/api/0/organizations/acme/issues/") and rx.match("/organizations/acme/issues")
+    assert not rx.match("/organizations/acme/issues/7/") and not rx.match("/organizations/a/b/issues/")
+
+
+def test_openapi_profile_serves_best_route(api):
+    from mcp_tester.upstream.openapi import routes
+    data, ctl = api
+    req = urllib.request.Request(f"http://127.0.0.1:{ctl}/openapi", method="POST",
+                                 data=json.dumps({"routes": routes(SMALL_SPEC)}).encode())
+    assert json.loads(urllib.request.urlopen(req, timeout=5).read())["routes"] == 4
+    _configure(ctl, "ok", profile="openapi")
+    assert json.loads(_get(data, "/api/0/organizations/acme/issues/42/")[1])["title"] == "documented"
+    # a literal segment beats a path parameter
+    assert json.loads(_get(data, "/api/0/organizations/acme/issues/stats/")[1]) == {"count": 5}
+    assert json.loads(_get(data, "/api/0/organizations/acme/issues/?cursor=x")[1])[0]["id"] == "example"
+    # unknown path: the generic answer
+    assert "results" in json.loads(_get(data, "/somewhere/else")[1])
+    _configure(ctl, "results-wrong-type", profile="openapi")
+    assert json.loads(_get(data, "/api/0/organizations/acme/issues/")[1]) == "not-a-list"
+    _configure(ctl, "ok", profile="tavily")
