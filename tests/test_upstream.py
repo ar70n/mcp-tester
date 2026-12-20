@@ -419,3 +419,12 @@ def test_deep_nesting_replaces_the_main_field(api):
     text = body.decode()
     assert text.count("[") >= fakeapi.DEEP_LEVELS and '"results": [[[' in text
     assert "__mcpt_deep__" not in text
+
+
+def test_many_results_caps_the_body_size_for_large_items():
+    # An item generated from a large schema must not make a multi-GB body.
+    small = fakeapi._many_results([{"id": 1}]).body
+    assert len(small) == fakeapi.MANY_RESULTS
+    big_item = {"id": "x", "blob": "y" * 200_000}
+    big = fakeapi._many_results({"results": [big_item]}).body["results"]
+    assert 10 <= len(big) <= fakeapi.MANY_RESULTS_BYTES // 200_000

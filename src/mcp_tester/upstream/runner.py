@@ -98,7 +98,7 @@ class FakeApiContainer:
         self.ca = certs / "ca.pem"
         script = Path(fakeapi.__file__).resolve()
         args = ["run", "-d", "--rm", "--name", self.name, "--network", INTERNAL_NETWORK,
-                "--memory", "512m", "--cpus", "1", "--pids-limit", "256", "--cap-drop", "ALL",
+                "--memory", "1g", "--cpus", "1", "--pids-limit", "256", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--read-only", "--label", f"io.mcp-tester.run={RUN_ID}",
                 "-v", f"{script}:/fakeapi.py:ro", "-v", f"{certs}:/certs:ro"]
         for h in [*self.hosts, REDIRECT_HOST, SSRF_HOST]:
