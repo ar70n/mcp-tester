@@ -529,13 +529,26 @@ def _huge(ok: Any) -> Reply:
     return Reply(200, _map_text(ok, lambda s: chunk))
 
 
+MANY_RESULTS = 20_000
+MANY_RESULTS_BYTES = 10_000_000
+
+
+def _many_copies(item: Any) -> list:
+    """Up to 20k copies of one result, but no more than ~10 MB in all: an item
+    generated from a large schema (hundreds of KB) would otherwise make a
+    multi-GB body that ties up the fake API instead of testing the server."""
+    size = len(json.dumps(item, default=str)) or 1
+    n = max(10, min(MANY_RESULTS, MANY_RESULTS_BYTES // size))
+    return [copy.deepcopy(item) for _ in range(n)]
+
+
 def _many_results(ok: Any) -> Reply:
     if isinstance(ok, list):  # a bare array at the root (e.g. Supabase's list endpoints)
-        return Reply(200, [copy.deepcopy(ok[0]) for _ in range(20000)] if ok else ok)
+        return Reply(200, _many_copies(ok[0]) if ok else ok)
     key = _results_key(ok)
     if key and isinstance(ok[key], list) and ok[key]:
         ok = dict(ok)
-        ok[key] = [copy.deepcopy(ok[key][0]) for _ in range(20000)]
+        ok[key] = _many_copies(ok[key][0])
     return Reply(200, ok)
 
 
