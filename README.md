@@ -55,12 +55,12 @@ upstream with a minimal reproducer.
 | [MCP Rust SDK (rmcp)](https://github.com/modelcontextprotocol/rust-sdk) | A stdio server exited when a notification arrived right after `server/discover`. | [#1505](https://github.com/modelcontextprotocol/rust-sdk/issues/1505) · [#1506](https://github.com/modelcontextprotocol/rust-sdk/pull/1506) |
 | [Supabase MCP](https://github.com/supabase/mcp) | `tools/list` failed or hung when the docs Content API was down. | [#671](https://github.com/supabase/mcp/issues/671) · [#721](https://github.com/supabase/mcp/pull/721) |
 | [Arcade MCP](https://github.com/ArcadeAI/arcade-mcp) | Any request, not only `initialize`, opened a new HTTP session, so `max_sessions` was never enforced. Reported with a fix; the maintainers shipped their own. | [#1060](https://github.com/ArcadeAI/arcade-mcp/pull/1060) · [#1064](https://github.com/ArcadeAI/arcade-mcp/pull/1064) |
+| [FastMCP](https://github.com/PrefectHQ/fastmcp) | A proxy answered a 2025-11-25 client's `ping` with `-32601` when its backend spoke 2026-07-28 (which removed `ping`). | [#7082](https://github.com/PrefectHQ/fastmcp/issues/7082) · [#7454](https://github.com/PrefectHQ/fastmcp/pull/7454) |
 
 ### Reported
 
 | Project | Bug | Links |
 |---|---|---|
-| [FastMCP](https://github.com/PrefectHQ/fastmcp) | A proxy answered a 2025-11-25 client's `ping` with `-32601` when its backend spoke 2026-07-28 (which removed `ping`). | [#7082](https://github.com/PrefectHQ/fastmcp/issues/7082) · [#7454](https://github.com/PrefectHQ/fastmcp/pull/7454) |
 | [ToolHive](https://github.com/stacklok/toolhive) | The proxy forwarded `notifications/cancelled` with the *client's* request id, so cancellations never reached the server behind it. | [#7480](https://github.com/stacklok/toolhive/issues/7480) · [#7481](https://github.com/stacklok/toolhive/pull/7481) |
 | [ToolHive](https://github.com/stacklok/toolhive) | Integers above 2^53 were rounded in every forwarded message. | [#7519](https://github.com/stacklok/toolhive/issues/7519) · [#7629](https://github.com/stacklok/toolhive/pull/7629) |
 | [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) | `serveStdio` fell back to the legacy era when a claim-less notification arrived during the era probe. | [#3236](https://github.com/modelcontextprotocol/typescript-sdk/issues/3236) · [#3237](https://github.com/modelcontextprotocol/typescript-sdk/pull/3237) |
