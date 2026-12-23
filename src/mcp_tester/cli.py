@@ -332,7 +332,10 @@ def cmd_upstream(a) -> int:
     finally:
         cleanup_run()
     n = sum(len(c.problems) for r in results for c in r.calls) + sum(len(r.problems) for r in results)
-    print(f"violations: {n} (audit: {cfg.audit_problems})\nreport: {Path(a.out) / 'upstream.md'}")
+    by = {v: sum(g.count for g in cfg.triage if g.verdict == v) for v in ("report", "check", "theoretical")}
+    n += cfg.audit_problems
+    print(f"violations: {n} (audit: {cfg.audit_problems}); worth reporting: {by['report']}, to check first: "
+          f"{by['check']}, theoretical: {by['theoretical']}\nreport: {Path(a.out) / 'upstream.md'}")
     return 0
 
 
