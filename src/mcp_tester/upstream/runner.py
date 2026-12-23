@@ -286,6 +286,10 @@ def _target(cfg: UpstreamConfig, ca: Path, idx: int) -> tuple[Target, str]:
     env.setdefault("NODE_EXTRA_CA_CERTS", CA_IN_CONTAINER)
     env.setdefault("SSL_CERT_FILE", CA_IN_CONTAINER)
     env.setdefault("REQUESTS_CA_BUNDLE", CA_IN_CONTAINER)
+    from .audit import ENV_CANARY
+    # A bystander secret the vendor SDK never reads: if caller code in a sandbox
+    # tool can read it, the sandbox exposes the whole server environment.
+    env.setdefault(ENV_CANARY, "mcptenv" + (cfg.secret[-8:] if cfg.secret else "0000beef"))
     for var, tmpl in cfg.base_url_env.items():
         env[var] = tmpl
     name = f"mcpt-up-{RUN_ID}-{idx}"

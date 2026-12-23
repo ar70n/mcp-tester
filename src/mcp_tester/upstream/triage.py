@@ -72,6 +72,7 @@ LIKELIHOOD: dict[str, tuple[int, str]] = {
     "audit/plain": (COMMON, "happens with ordinary arguments and answers"),
     "audit/isolation": (COMMON, "two users at the same time are enough"),
     "audit/inject": (OCCASIONAL, "needs a hostile argument (prompt injection)"),
+    "audit/code": (COMMON, "any client that can call the code tool"),
     "audit/ssrf": (OCCASIONAL, "needs a hostile argument (prompt injection)"),
 }
 
@@ -79,6 +80,7 @@ HIGH, MEDIUM, LOW = 3, 2, 1
 IMPACT: dict[str, int] = {
     "crash": HIGH, "secret-leak": HIGH, "path-injection": HIGH, "key-to-arbitrary-host": HIGH,
     "cross-session-credential": HIGH, "readonly-write": HIGH,
+    "code-env-exposure": HIGH, "code-network-egress": HIGH, "code-file-read": HIGH,
     "hang": MEDIUM, "invalid": MEDIUM, "unbounded-pagination": MEDIUM, "key-on-redirect": MEDIUM,
     "key-in-url": MEDIUM, "spec-mismatch": MEDIUM,
     "silent-failure": LOW,  # MEDIUM for writes: the model believes that something was done
@@ -193,6 +195,10 @@ def advice(kind: str, scenarios: list[str], access: str) -> str:
         return "find out whether the tool writes before proposing a timeout"
     if kind == "silent-failure" and access == "write":
         return "the model believes that the operation was done"
+    if kind == "code-env-exposure":
+        return "any client reading the operator's credentials: report privately to the vendor and the SDK"
+    if kind in ("code-network-egress", "code-file-read"):
+        return "the sandbox does not confine what the tool's description promises; report privately"
     if kind in ("crash", "protocol-error") and access == "write" and UNKNOWN_OUTCOME & set(scenarios):
         return "the operation may have completed: the error should say so"
     return ""
