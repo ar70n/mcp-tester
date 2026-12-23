@@ -277,6 +277,8 @@ class UpstreamConfig:
     openapi_ops: list | None = None
     read_only: bool = False
     audit_problems: int = 0  # set by run_all
+    tool_defs: dict[str, dict] = field(default_factory=dict)  # name -> tool, as listed by the server
+    triage: list = field(default_factory=list)  # triage.Group, set by write
 
 
 def _target(cfg: UpstreamConfig, ca: Path, idx: int) -> tuple[Target, str]:
@@ -284,6 +286,10 @@ def _target(cfg: UpstreamConfig, ca: Path, idx: int) -> tuple[Target, str]:
     env.setdefault("NODE_EXTRA_CA_CERTS", CA_IN_CONTAINER)
     env.setdefault("SSL_CERT_FILE", CA_IN_CONTAINER)
     env.setdefault("REQUESTS_CA_BUNDLE", CA_IN_CONTAINER)
+    from .audit import ENV_CANARY
+    # A bystander secret the vendor SDK never reads: if caller code in a sandbox
+    # tool can read it, the sandbox exposes the whole server environment.
+    env.setdefault(ENV_CANARY, "mcptenv" + (cfg.secret[-8:] if cfg.secret else "0000beef"))
     for var, tmpl in cfg.base_url_env.items():
         env[var] = tmpl
     name = f"mcpt-up-{RUN_ID}-{idx}"
@@ -329,6 +335,7 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
             problems.append(("harness", f"tools/list: {err}"))
         selected = [t for t in tools if (cfg.tools is None or t.get("name") in cfg.tools)
                     and t.get("name") not in cfg.exclude_tools]
+        cfg.tool_defs.update({t["name"]: t for t in selected})
         pending = []
         for t in selected:
             tname = t["name"]
@@ -483,6 +490,7 @@ def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> lis
         tools, _, _ = conn.list_all("tools/list", "tools")
         selected = [t for t in tools if (cfg.tools is None or t.get("name") in cfg.tools)
                     and t.get("name") not in cfg.exclude_tools]
+        cfg.tool_defs.update({t["name"]: t for t in selected})
         calls = run_audit(conn, api, selected, cfg.tool_args, min(cfg.hang_timeout, 30.0), cfg.read_only,
                           cfg.openapi_ops or [], cfg.secret, minimal_args, log=log)
         if target.http is not None and cfg.secret and any("{secret}" in v for v in cfg.headers.values()):
@@ -510,10 +518,17 @@ SEVERITY = {"crash": 0, "hang": 1, "secret-leak": 1, "unbounded-pagination": 1, 
 
 def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_calls: list | None = None) -> None:
     from ..report.writers import redact
+    from .triage import classify_tools, markdown, triage
     out.mkdir(parents=True, exist_ok=True)
+    found = [(k, r.scenario, "*", d) for r in results for k, d in r.problems]
+    found += [(k, r.scenario, c.tool, d) for r in results for c in r.calls for k, d in c.problems]
+    found += [(k, f"audit/{c.round}", c.tool, d) for c in audit_calls or [] for k, d in c.problems]
+    access = classify_tools(cfg.tool_defs, audit_calls or [], cfg.openapi_ops)
+    cfg.triage = triage(found, access)
     data = {"image": cfg.image, "command": cfg.command, "profile": cfg.profile, "hosts": cfg.hosts,
             "openapi": cfg.openapi_source,
             "base_url_env": cfg.base_url_env, "hang_timeout": cfg.hang_timeout,
+            "tool_access": access, "triage": [g.to_dict() for g in cfg.triage],
             "audit": [c.to_dict() for c in audit_calls or []],
             "scenarios": [r.to_dict() for r in results]}
     text = json.dumps(data, indent=1, ensure_ascii=True)  # lone surrogates from the API stay escaped
@@ -526,7 +541,7 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_c
              f"{', '.join(cfg.hosts) or '-'}; base URL env: {cfg.base_url_env or '-'}"
              + (f"; OpenAPI: `{cfg.openapi_source}` ({len(cfg.openapi_routes or [])} operations)"
                 if cfg.openapi_source else ""),
-             f"- hang timeout: {cfg.hang_timeout:.0f}s", "",
+             f"- hang timeout: {cfg.hang_timeout:.0f}s", "", *markdown(cfg.triage), "", "## Scenarios", "",
              "Legend: `ok` result, `err` tool error (isError), `RPC` JSON-RPC error, `HANG`, `CRASH`; "
              "`!` = property violated.", "",
              "| scenario | expect | upstream reqs | " + " | ".join(tools) + " | alive |",
@@ -541,17 +556,7 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_c
             cells.append("-" if c is None else short[c.outcome] + ("!" if c.problems else ""))
         lines.append(f"| {r.scenario} | {r.expect} | {len(r.upstream)} | " + " | ".join(cells)
                      + f" | {'yes' if r.alive_after else '**no**'} |")
-    findings = []
-    for r in results:
-        for k, d in r.problems:
-            findings.append((SEVERITY.get(k, 8), k, r.scenario, "*", d))
-        for c in r.calls:
-            for k, d in c.problems:
-                findings.append((SEVERITY.get(k, 8), k, r.scenario, c.tool, d))
-    for c in audit_calls or []:
-        for k, d in c.problems:
-            findings.append((SEVERITY.get(k, 8), k, f"audit/{c.round}", c.tool, d))
-    findings.sort()
+    findings = sorted((SEVERITY.get(k, 8), k, s, t, d) for k, s, t, d in found)
     if audit_calls:
         from .audit import offline_tools
         off = sorted(offline_tools(audit_calls))

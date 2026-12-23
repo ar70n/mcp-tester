@@ -6,6 +6,7 @@
     mcp-tester run --stdio|--http-cmd "<intermediary command with {spy} or {spy_url}>" [--spy-era E] [options]
     mcp-tester replay <repro.json> [--stdio "<command>" | --http URL | --http-cmd CMD]
     mcp-tester list-checks [--markdown]
+    mcp-tester baseline <report.json> --name N --sdk PACKAGE --sdk-version V [--out FILE]
     mcp-tester upstream --image IMG --cmd "<command>" --profile P --host api.vendor.com [options]
 """
 
@@ -163,6 +164,8 @@ def cmd_run(a) -> int:
 
     from .transport.http import stop_all_servers
 
+    from .report.origin import attribute, choose
+    baselines = [] if a.sdk == "none" else choose(a.sdk, "stdio" if a.stdio else "http")
     target = _make_target(a)
     if a.spy is not None and not a.checks:
         # The spy is deliberately lenient (it must take whatever an intermediary forwards, to observe it), so
@@ -186,9 +189,14 @@ def cmd_run(a) -> int:
     report.options["docker"] = a.docker
     if a.spy is not None:
         report.options["spy"] = a.spy.describe()
+    attribute(report, baselines, explicit=a.sdk != "auto")
     jp, mp = write_report(report, a.out)
     c = report.counts()
     print(f"findings: crash={c['crash']} must={c['must']} should={c['should']} suspicious={c['suspicious']}")
+    if report.sdk:
+        own = sum(1 for f in report.all_findings() if f.origin == "server")
+        print(f"{own} of the server's own, {sum(c.values()) - own} from its SDK ({report.sdk['sdk']} "
+              f"{report.sdk['version']})")
     print(f"report: {mp}\n        {jp}")
     return exit_code(report, a.fail_on)
 
@@ -271,6 +279,17 @@ def cmd_list_checks(a) -> int:
     return 0
 
 
+def cmd_baseline(a) -> int:
+    from .report.origin import Baseline, report_keys
+
+    d = json.loads(Path(a.report).read_text("utf-8"))
+    b = Baseline(a.name, a.sdk, a.sdk_version, d["transport"], report_keys(d))
+    out = Path(a.out or f"{a.name}-{b.transport}.json")
+    out.write_text(json.dumps(b.to_dict(), indent=1) + "\n", "utf-8")
+    print(f"{out}: {len(b.keys)} findings of {a.sdk} {a.sdk_version} over {b.transport}")
+    return 0
+
+
 def cmd_summarize(a) -> int:
     """One Markdown table row per report.json (for comparing servers)."""
     print("| Server | Version | Eras | Checks pass/fail/skip/err | crash | must | should | suspicious "
@@ -332,7 +351,10 @@ def cmd_upstream(a) -> int:
     finally:
         cleanup_run()
     n = sum(len(c.problems) for r in results for c in r.calls) + sum(len(r.problems) for r in results)
-    print(f"violations: {n} (audit: {cfg.audit_problems})\nreport: {Path(a.out) / 'upstream.md'}")
+    by = {v: sum(g.count for g in cfg.triage if g.verdict == v) for v in ("report", "check", "theoretical")}
+    n += cfg.audit_problems
+    print(f"violations: {n} (audit: {cfg.audit_problems}); worth reporting: {by['report']}, to check first: "
+          f"{by['check']}, theoretical: {by['theoretical']}\nreport: {Path(a.out) / 'upstream.md'}")
     return 0
 
 
@@ -361,6 +383,11 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--seed", type=int, default=0, help="fuzzing seed (default 0; -1 for random)")
     r.add_argument("--fail-on", choices=["crash", "must", "should", "suspicious", "never"], default="must",
                    help="exit with status 1 if there are findings this severe or worse (default must)")
+    r.add_argument("--sdk", default="auto", metavar="NAME|FILE",
+                   help="set apart the findings that a minimal server on the same MCP SDK gives too: auto "
+                        "(default: recognise the SDK from the findings), none, a shipped baseline (typescript-v1, "
+                        "typescript-v2, python), or a file: a baseline or the report.json of a "
+                        "reference server")
     r.add_argument("-q", "--quiet", action="store_true")
     r.set_defaults(func=cmd_run)
 
@@ -373,6 +400,15 @@ def main(argv: list[str] | None = None) -> int:
     sm = sub.add_parser("summarize", help="Markdown table summarising several report.json files")
     sm.add_argument("reports", nargs="+")
     sm.set_defaults(func=cmd_summarize)
+
+    bl = sub.add_parser("baseline", help="turn the report.json of a minimal server into an SDK baseline for "
+                        "'run --sdk'")
+    bl.add_argument("report")
+    bl.add_argument("--name", required=True, help="short name, e.g. typescript-v1")
+    bl.add_argument("--sdk", required=True, help="package name of the SDK")
+    bl.add_argument("--sdk-version", required=True)
+    bl.add_argument("--out", help="default: NAME-TRANSPORT.json")
+    bl.set_defaults(func=cmd_baseline)
 
     up = sub.add_parser("upstream", help="fault injection at the API boundary: a fake vendor API answers the "
                         "server's outbound calls with malformed, huge, failing or stalled responses")

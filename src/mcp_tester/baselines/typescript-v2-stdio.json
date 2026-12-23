@@ -1,0 +1,266 @@
+{
+ "name": "typescript-v2",
+ "sdk": "@modelcontextprotocol/server",
+ "version": "2.6.0",
+ "transport": "stdio",
+ "findings": [
+  [
+   "legacy",
+   "fuzz.envelope",
+   "must",
+   "Minimal case: no response to request id <n> (server still alive)."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request",
+   "should",
+   "No error response to a bare JSON number; the message was silently ignored."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request",
+   "should",
+   "No error response to a request whose method is a number (no id); the message was silently ignored."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request",
+   "should",
+   "No error response to an empty JSON array; the message was silently ignored."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request",
+   "should",
+   "No error response to an object that is neither request nor notification; the message was silently ignored."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request-with-id",
+   "must",
+   "No response to a request whose method is a number (request id <s>) although the server keeps answering other requests."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request-with-id",
+   "must",
+   "No response to a request whose params is a string (request id <s>) although the server keeps answering other requests."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request-with-id",
+   "must",
+   "No response to a request whose params is an array (request id <s>) although the server keeps answering other requests."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request-with-id",
+   "must",
+   "No response to a request without method (request id <s>) although the server keeps answering other requests."
+  ],
+  [
+   "legacy",
+   "jsonrpc.parse-error",
+   "should",
+   "No error response to JSON with a trailing comma; the message was silently ignored."
+  ],
+  [
+   "legacy",
+   "jsonrpc.parse-error",
+   "should",
+   "No error response to a plain-text line; the message was silently ignored."
+  ],
+  [
+   "legacy",
+   "jsonrpc.parse-error",
+   "should",
+   "No error response to truncated JSON; the message was silently ignored."
+  ],
+  [
+   "legacy",
+   "legacy.request-before-initialize",
+   "suspicious",
+   "tools/list was processed before initialize."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "prompts/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/templates/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "tools/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "robust.extra-fields",
+   "must",
+   "No response to a request with an unknown top-level member (request id <n>) although the server keeps answering other requests."
+  ],
+  [
+   "modern",
+   "cancel.ignored-when-invalid",
+   "suspicious",
+   "After invalid cancellation notifications, a well-formed liveness probe gets an error: {<s>:<s>,<s>:<n>,<s>:{<s>:<n>,<s>:<s>}}"
+  ],
+  [
+   "modern",
+   "era.notification-keeps-era",
+   "must",
+   "After a notification without _meta, server/discover is no longer served (<n>): the connection was switched to another protocol era."
+  ],
+  [
+   "modern",
+   "era.notification-keeps-era",
+   "must",
+   "After the switch, a <n><n><n> tools/list request is answered without resultType, ttlMs, cacheScope (served under legacy semantics)."
+  ],
+  [
+   "modern",
+   "fuzz.envelope",
+   "must",
+   "Minimal case: after the case, the liveness probe gets an error: {<s>:<s>,<s>:<s>,<s>:{<s>:<n>,<s>:<s>}}."
+  ],
+  [
+   "modern",
+   "fuzz.envelope",
+   "must",
+   "Minimal case: no response to request id <n> (server still alive)."
+  ],
+  [
+   "modern",
+   "fuzz.meta",
+   "must",
+   "Minimal case: after the case, the liveness probe gets an error: {<s>:<s>,<s>:<s>,<s>:{<s>:<n>,<s>:<s>}}."
+  ],
+  [
+   "modern",
+   "fuzz.meta",
+   "must",
+   "Minimal case: no response to request id <n> (server still alive)."
+  ],
+  [
+   "modern",
+   "fuzz.notifications",
+   "must",
+   "Minimal case: after the case, the liveness probe gets an error: {<s>:<s>,<s>:<s>,<s>:{<s>:<n>,<s>:<s>}}."
+  ],
+  [
+   "modern",
+   "jsonrpc.invalid-request",
+   "should",
+   "No error response to a bare JSON number; the message was silently ignored."
+  ],
+  [
+   "modern",
+   "jsonrpc.invalid-request",
+   "should",
+   "No error response to a request whose method is a number (no id); the message was silently ignored."
+  ],
+  [
+   "modern",
+   "jsonrpc.invalid-request",
+   "should",
+   "No error response to an empty JSON array; the message was silently ignored."
+  ],
+  [
+   "modern",
+   "jsonrpc.invalid-request",
+   "should",
+   "No error response to an object that is neither request nor notification; the message was silently ignored."
+  ],
+  [
+   "modern",
+   "jsonrpc.invalid-request-with-id",
+   "must",
+   "No response to a request whose method is a number (request id <s>) although the server keeps answering other requests."
+  ],
+  [
+   "modern",
+   "jsonrpc.invalid-request-with-id",
+   "must",
+   "No response to a request whose params is a string (request id <s>) although the server keeps answering other requests."
+  ],
+  [
+   "modern",
+   "jsonrpc.invalid-request-with-id",
+   "must",
+   "No response to a request whose params is an array (request id <s>) although the server keeps answering other requests."
+  ],
+  [
+   "modern",
+   "jsonrpc.invalid-request-with-id",
+   "must",
+   "No response to a request without method (request id <s>) although the server keeps answering other requests."
+  ],
+  [
+   "modern",
+   "jsonrpc.notifications-no-response",
+   "suspicious",
+   "After a burst of notifications, a well-formed liveness probe gets an error: {<s>:<s>,<s>:<n>,<s>:{<s>:<n>,<s>:<s>}}"
+  ],
+  [
+   "modern",
+   "jsonrpc.parse-error",
+   "should",
+   "No error response to JSON with a trailing comma; the message was silently ignored."
+  ],
+  [
+   "modern",
+   "jsonrpc.parse-error",
+   "should",
+   "No error response to a plain-text line; the message was silently ignored."
+  ],
+  [
+   "modern",
+   "jsonrpc.parse-error",
+   "should",
+   "No error response to truncated JSON; the message was silently ignored."
+  ],
+  [
+   "modern",
+   "pagination.invalid-cursor",
+   "should",
+   "prompts/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "modern",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "modern",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/templates/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "modern",
+   "pagination.invalid-cursor",
+   "should",
+   "tools/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "modern",
+   "robust.extra-fields",
+   "must",
+   "No response to a request with an unknown top-level member (request id <n>) although the server keeps answering other requests."
+  ]
+ ]
+}

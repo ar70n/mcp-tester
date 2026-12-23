@@ -1,0 +1,128 @@
+{
+ "name": "typescript-v2",
+ "sdk": "@modelcontextprotocol/server",
+ "version": "2.6.0",
+ "transport": "http",
+ "findings": [
+  [
+   "legacy",
+   "cancel.in-flight",
+   "should",
+   "After notifications/cancelled, the server still sent <n> message(s) (response) for the cancelled request."
+  ],
+  [
+   "legacy",
+   "http.batch",
+   "should",
+   "A batch body was processed (HTTP <n>); batching is not part of MCP since <n><n><n> and the body MUST be a single message."
+  ],
+  [
+   "legacy",
+   "jsonrpc.id-echo",
+   "suspicious",
+   "Integer id <n> (> <n>^<n>) came back altered as <n>: the server parses ids as IEEE<n> doubles and loses precision."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request-with-id",
+   "should",
+   "The HTTP request carrying a request whose method is a number (id <s>) was answered with HTTP <n> but no JSON-RPC response for that id (a JSON-RPC error with id null although the id was readable)."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request-with-id",
+   "should",
+   "The HTTP request carrying a request without method (id <s>) was answered with HTTP <n> but no JSON-RPC response for that id (a JSON-RPC error with id null although the id was readable)."
+  ],
+  [
+   "legacy",
+   "legacy.request-before-initialize",
+   "suspicious",
+   "tools/list was processed before initialize."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "prompts/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/templates/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "tools/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "robust.extra-fields",
+   "suspicious",
+   "A valid request with an unknown top-level member was rejected."
+  ],
+  [
+   "modern",
+   "http.request-content-type",
+   "suspicious",
+   "A request with Accept: text/event-stream only was answered with Content-Type application/json."
+  ],
+  [
+   "modern",
+   "jsonrpc.id-echo",
+   "suspicious",
+   "Integer id <n> (> <n>^<n>) came back altered as <n>: the server parses ids as IEEE<n> doubles and loses precision."
+  ],
+  [
+   "modern",
+   "jsonrpc.invalid-request-with-id",
+   "should",
+   "The HTTP request carrying a request whose method is a number (id <s>) was answered with HTTP <n> but no JSON-RPC response for that id (a JSON-RPC error with id null although the id was readable)."
+  ],
+  [
+   "modern",
+   "jsonrpc.invalid-request-with-id",
+   "should",
+   "The HTTP request carrying a request without method (id <s>) was answered with HTTP <n> but no JSON-RPC response for that id (a JSON-RPC error with id null although the id was readable)."
+  ],
+  [
+   "modern",
+   "pagination.invalid-cursor",
+   "should",
+   "prompts/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "modern",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "modern",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/templates/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "modern",
+   "pagination.invalid-cursor",
+   "should",
+   "tools/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "modern",
+   "robust.extra-fields",
+   "suspicious",
+   "A valid request with an unknown top-level member was rejected."
+  ]
+ ]
+}

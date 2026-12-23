@@ -67,6 +67,12 @@ def _norm_msg(msg: str) -> str:
     return msg.strip()
 
 
+def finding_key(f: Finding) -> tuple[str, str, str]:
+    """What makes two findings the same defect: check, normalised message, severity."""
+    base = f.check_id.split(".fuzz.")[0]
+    return (base.rsplit(".", 1)[0] if base.startswith("fuzz.") else base, _norm_msg(f.message), f.severity.value)
+
+
 def root_cause_groups(findings: list) -> list[dict]:
     """Group raw findings by (check id, normalised message): one defect shows
     up as many raw findings (per variant, per era, per fuzz target). The
@@ -74,14 +80,15 @@ def root_cause_groups(findings: list) -> list[dict]:
     groups: dict = {}
     order: list = []
     for f in findings:
-        base = f.check_id.split(".fuzz.")[0]
-        key = (base.rsplit(".", 1)[0] if base.startswith("fuzz.") else base, _norm_msg(f.message), f.severity.value)
+        key = finding_key(f)
         if key not in groups:
             groups[key] = {"check_id": key[0], "severity": f.severity.value, "pattern": key[1],
-                           "count": 0, "eras": set(), "examples": []}
+                           "count": 0, "eras": set(), "examples": [], "origin": f.origin}
             order.append(key)
         g = groups[key]
         g["count"] += 1
+        if f.origin == "server":  # attributed in one era only: still to be looked at
+            g["origin"] = "server"
         g["eras"].add(f.era)
         if len(g["examples"]) < 3:
             g["examples"].append(f.message)
@@ -103,9 +110,12 @@ def to_json(report) -> dict:
         "started": report.started,
         "duration_s": round(report.duration, 2),
         "options": report.options,
+        "transport": report.transport,
         "server": report.profile.to_dict() if report.profile else None,
+        "sdk": report.sdk,
         "summary": {
             "findings": report.counts(),
+            "findings_from_sdk": report.counts("sdk"),
             "checks": {s.value: sum(1 for r in report.results if r.status is s) for s in Status},
             "root_causes": len(root_cause_groups(findings)),
         },
@@ -151,10 +161,17 @@ def to_markdown(report) -> str:
         for n in p.notes:
             lines.append(f"- Note: {n}")
     c = report.counts()
-    lines += ["", "## Summary", "",
-              "| Severity | Findings |", "|---|---|"]
-    for s in Severity:
-        lines.append(f"| {SEV_LABEL[s]} | {c[s.value]} |")
+    sdk = report.sdk
+    if sdk:
+        from_sdk = report.counts("sdk")
+        lines += [f"- **SDK:** behaves like `{sdk['sdk']}` {sdk['version']} ({sdk['how']})",
+                  "", "## Summary", "",
+                  "| Severity | The server's own | From its SDK |", "|---|---|---|"]
+        lines += [f"| {SEV_LABEL[s]} | {c[s.value] - from_sdk[s.value]} | {from_sdk[s.value]} |" for s in Severity]
+    else:
+        lines += ["", "## Summary", "",
+                  "| Severity | Findings |", "|---|---|"]
+        lines += [f"| {SEV_LABEL[s]} | {c[s.value]} |" for s in Severity]
     st = {s: sum(1 for r in report.results if r.status is s) for s in Status}
     lines += ["", f"Checks: {st[Status.PASS]} passed, {st[Status.FAIL]} failed, {st[Status.SKIP]} skipped, "
                   f"{st[Status.ERROR]} tester errors."]
@@ -163,6 +180,9 @@ def to_markdown(report) -> str:
             f"{s['era']}/{s['target']}: {s['examples']} examples, {s['failures']} failure(s)"
             for s in report.fuzz_stats)]
     findings = report.all_findings()
+    sdk_groups = root_cause_groups([f for f in findings if f.origin == "sdk"])
+    n_sdk = sum(g["count"] for g in sdk_groups)
+    findings = [f for f in findings if f.origin != "sdk"]
     groups = root_cause_groups(findings)
     if groups:
         lines += ["", "## Findings grouped by root cause", "",
@@ -171,9 +191,17 @@ def to_markdown(report) -> str:
         for i, g in enumerate(groups, 1):
             lines.append(f"| {i} | {g['severity']} | `{g['check_id']}` | {', '.join(g['eras'])} | {g['count']} | "
                          f"{g['pattern'][:80].replace('|', '/')} |")
+    if sdk_groups:
+        lines += ["", f"## From the SDK (`{sdk['sdk']}`)", "",
+                  f"{n_sdk} finding(s) that a minimal server on version {sdk['version']} of the SDK gives too. They "
+                  "are not the server's to fix: report them to the SDK, if at all. Details and reproducers are in "
+                  "`report.json` and `repro/`.", "",
+                  "| Severity | Check | Eras | Raw | Pattern |", "|---|---|---|---|---|"]
+        lines += [f"| {g['severity']} | `{g['check_id']}` | {', '.join(g['eras'])} | {g['count']} | "
+                  f"{g['pattern'][:110].replace('|', '/')} |" for g in sdk_groups]
     lines += ["", "## Findings", ""]
     if not findings:
-        lines.append("No findings.")
+        lines.append("No findings of the server's own." if sdk_groups else "No findings.")
     for i, f in enumerate(findings, 1):
         lines += [f"### {i}. [{SEV_LABEL[f.severity]}] `{f.check_id}` ({f.era}) — {f.title}", "",
                   f.message, ""]

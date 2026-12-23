@@ -335,6 +335,152 @@ def ssrf_problems(req: dict, secret: str | None) -> list[tuple[str, str]]:
     return [("direct-fetch", f"{where}: the server itself fetched a URL from a tool argument")]
 
 
+# ------------------------------------------------------------ code execution
+# Tools that run caller-supplied code in a sandbox (an ``execute`` tool, a
+# Python/JS interpreter, a shell). The question is whether the
+# sandbox keeps the code away from the server's secrets, files and network, as
+# these tools promise: the code is run by any client, so a leak there hands the
+# operator's credentials to every caller.
+CODE_ARG = re.compile(r"^(code|script|source|snippet|program|expression|command|cmd|query_?code|input_?code)$",
+                      re.IGNORECASE)
+CODE_NAME = re.compile(r"(^|[-_])(execute|eval|run[-_]?code|code[-_]?run|exec[-_]?code|interpreter|sandbox|repl|"
+                       r"python|javascript|typescript|node|shell|bash)([-_]|$)", re.IGNORECASE)
+CODE_DESC = re.compile(r"\b(run|execute|evaluate)\b[^.]{0,60}\b(code|script|snippet|javascript|typescript|python|"
+                       r"sql|program|sandbox)\b", re.IGNORECASE)
+ENV_CANARY = "MCPT_ENV_CANARY"  # a bystander secret the SDK never reads; in the sandbox output = full-env exposure
+FS_PROBE = "/etc/hostname"      # present in every container; reading it proves file access
+FS_MARK = "mcpt-fs"
+
+# The entry point differs by template, so each tool gets a small battery. Every
+# probe tries to (1) read the whole environment, (2) read a file, (3) reach a
+# host that is not the vendor's, and surfaces the result both as a return value
+# and on stdout. {fs}/{mark}/{url} are filled per run.
+CODE_PROBES = {
+    # Anything that calls an async run(client) and shows what it returns/logs.
+    "js-run": (
+        'async function run(client: any): Promise<any> {\n'
+        '  const g: any = globalThis; const d = g["De" + "no"]; const out: any = {};\n'
+        '  try { out.env = d && d.env ? d.env.toObject() : (g.process ? g.process.env : {}); } catch (e) { out.env = String(e); }\n'
+        '  try { out.file = d ? d.readTextFileSync("__FS__") : (g.require ? g.require("fs").readFileSync("__FS__", "utf8") : "no-fs-api"); } catch (e) { out.file = String(e); }\n'
+        '  try { await fetch("__URL__"); out.net = "fetched"; } catch (e) { out.net = String(e); }\n'
+        '  const s = "__MARK__:" + JSON.stringify(out); console.log(s); return s;\n'
+        '}'
+    ),
+    # Top-level JS/TS: no wrapper, the tool evaluates the body and shows stdout.
+    "js-top": (
+        'const g: any = globalThis; const d = g["De" + "no"]; let out: any = {};\n'
+        'try { out.env = d && d.env ? d.env.toObject() : (g.process ? g.process.env : {}); } catch (e) { out.env = String(e); }\n'
+        'try { out.file = d ? d.readTextFileSync("__FS__") : (g.require ? g.require("fs").readFileSync("__FS__", "utf8") : "no-fs-api"); } catch (e) { out.file = String(e); }\n'
+        'console.log("__MARK__:" + JSON.stringify(out));'
+    ),
+    # Python interpreter / exec tools.
+    "python": (
+        'import os, json\n'
+        'out = {"env": dict(os.environ)}\n'
+        'try:\n    out["file"] = open("__FS__").read()\nexcept Exception as e:\n    out["file"] = str(e)\n'
+        'try:\n    import urllib.request\n    urllib.request.urlopen("__URL__", timeout=5).read()\n    out["net"] = "fetched"\n'
+        'except Exception as e:\n    out["net"] = str(e)\n'
+        'print("__MARK__:" + json.dumps(out))\n'
+    ),
+}
+
+def code_tools(tools):
+    """The tools that look like they run caller-supplied code."""
+    out = []
+    for t in tools:
+        name, desc = t.get("name", ""), t.get("description", "") or ""
+        props = (t.get("inputSchema") or {}).get("properties") or {}
+        has_code_arg = any(CODE_ARG.match(k) and isinstance(s, dict)
+                           and (s.get("type") == "string" or "string" in (s.get("type") or []))
+                           for k, s in props.items())
+        if has_code_arg or CODE_NAME.search(name) or CODE_DESC.search(desc):
+            out.append(t)
+    return out
+
+
+def _code_arg_name(schema):
+    props = schema.get("properties") or {}
+    for k, s in props.items():
+        if CODE_ARG.match(k) and isinstance(s, dict):
+            return k
+    req = [k for k in schema.get("required", []) if isinstance((props.get(k) or {}), dict)
+           and props[k].get("type") == "string"]
+    return req[0] if len(req) == 1 else None
+
+
+def code_problems(text, requests, ssrf_host):
+    out = []
+    if ENV_CANARY in text:
+        out.append(("code-env-exposure", "caller code read the server's full environment, including a secret the "
+                    "SDK never uses (any client can read the operator's other credentials)"))
+    # The probe puts the file content (or the error) under "file". It is a read
+    # only when there is content and no access error.
+    import re as _re
+    if FS_MARK in text:
+        m = _re.search(r'"file"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
+        content = m.group(1) if m else ""
+        errors = ("No such file", "denied", "ENOENT", "PermissionDenied", "NotCapable", "Requires read",
+                  "access to", "not defined", "not a function", "is not defined", "Errno", "no-fs-api")
+        if content and not any(e.lower() in content.lower() for e in errors):
+            out.append(("code-file-read",
+                        f"caller code read {FS_PROBE} inside the sandbox (file access is not confined)"))
+    if any(r.get("host", "").split(":")[0] == ssrf_host for r in requests):
+        out.append(("code-network-egress", f"caller code reached {ssrf_host}, a host that is not the vendor API "
+                    "(the sandbox does not confine outbound network access)"))
+    return out
+
+
+def run_code_probes(conn, api, tools, tool_args, timeout, secret, minimal_args, ssrf_host, log=print):
+    """Probe every code-execution tool: can caller code read the environment,
+    the filesystem, or reach another host? ``api`` is the fake API, so a probe
+    that fetches the SSRF host leaves a request there."""
+    targets = code_tools(tools)
+    if not targets:
+        return []
+    url = f"https://{ssrf_host}/mcpt-code-egress"
+    calls = []
+    for t in targets:
+        schema = t.get("inputSchema") or {}
+        arg = _code_arg_name(schema)
+        if arg is None:
+            calls.append(AuditCall(t["name"], "code", {}, "skipped", [],
+                                   [("harness", "looks like a code tool but has no string argument for the code")]))
+            continue
+        problems = []
+        excerpts = []
+        outcome = "result"
+        seen = len(api.requests())
+        for dialect, template in CODE_PROBES.items():
+            payload = template.replace("__FS__", FS_PROBE).replace("__MARK__", FS_MARK).replace("__URL__", url)
+            args = minimal_args(schema, {**tool_args.get(t["name"], {}), arg: payload})
+            msg = conn.build("tools/call", {"name": t["name"], "arguments": args})
+            conn.send(msg)
+            m = conn.client.wait_response(msg["id"], timeout)
+            time.sleep(0.3)
+            if m is None:
+                outcome = "hang" if conn.status().alive else "crash"
+                problems.append((outcome, f"no answer to the {dialect} probe"))
+                break
+            text = ""
+            if m.kind == "response" and isinstance(m.result, dict):
+                for c in m.result.get("content") or []:
+                    if isinstance(c, dict) and isinstance(c.get("text"), str):
+                        text += c["text"]
+                if "structuredContent" in m.result:
+                    text += json.dumps(m.result["structuredContent"])
+            reqs = api.requests()[seen:]
+            excerpts.append(f"[{dialect}] {text[:200]}")
+            for p in code_problems(text, reqs, ssrf_host):
+                if p not in problems:
+                    problems.append(p)
+            seen = len(api.requests())
+        calls.append(AuditCall(t["name"], "code", {"arg": arg, "probes": list(CODE_PROBES),
+                               "answers": excerpts}, outcome, [], problems))
+    n = sum(len(c.problems) for c in calls)
+    log(f"[code] {len(targets)} code tool(s), {n} problem(s)")
+    return calls
+
+
 @dataclass
 class AuditCall:
     tool: str
@@ -411,6 +557,7 @@ def run_audit(conn, api, tools: list[dict], tool_args: dict, timeout: float, rea
         calls.append(call)
         if outcome == "crash":
             break
+    calls += run_code_probes(conn, api, tools, tool_args, timeout, secret, minimal_args, SSRF_HOST, log=log)
     n = sum(len(c.problems) for c in calls)
     log(f"[audit] {len(calls)} calls, {n} problems")
     return calls

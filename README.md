@@ -160,6 +160,26 @@ For every generated case:
 4. **P4** afterwards, a liveness probe (`server/discover`, or `ping` in the
    legacy era) still gets a *result*.
 
+### Telling the SDK's bugs from the server's
+
+Most conformance findings on a server come from its MCP SDK, not its own code:
+every server built on the same SDK shows the same twenty, and the server's
+authors cannot fix them. `run` sets those apart. `examples/sdk-baselines` holds
+a minimal server for each SDK (TypeScript v1 `@modelcontextprotocol/sdk`,
+TypeScript v2 `@modelcontextprotocol/server`, Python `mcp`); what the tester
+finds on it is that SDK's baseline, recorded under `src/mcp_tester/baselines`.
+
+`--sdk auto` (the default) recognises the SDK from the findings themselves — a
+black-box tester cannot read the server's dependencies — and the report then
+splits "the server's own" from "from its SDK", so a maintainer sees only what
+is theirs to fix. `--sdk none` turns this off; `--sdk typescript-v2` (or a
+`report.json` of any reference server) names the baseline explicitly. Record a
+fresh baseline, after an SDK or a check changes, with
+`examples/sdk-baselines/record.sh` and `mcp-tester baseline`.
+
+Origin validation (DNS-rebinding protection) is never attributed to the SDK:
+the SDKs ship the guard, and turning it on is the server's job.
+
 ## Fault injection at the API boundary
 
 Many MCP servers are thin wrappers around a SaaS API, and most of their code
@@ -240,6 +260,43 @@ server *sends*, rather than how it copes. `--no-audit` skips it.
 
 Tools that answered without calling the API are listed in the report and are
 not judged by the fault scenarios.
+
+### Code-execution tools (the "Code Mode" sandbox)
+
+Some servers expose a tool that runs caller-supplied code against the vendor
+SDK in a sandbox — an `execute` tool, a Python/JS interpreter, a shell. The audit recognises them (by a `code`/`script`/`source` argument, by a
+name like `execute`/`run_code`, or by a description that says it runs code) and
+sends probe code in a few dialects (an async `run(client)`, top-level JS/TS,
+Python) that tries to step outside the sandbox:
+
+| Property | Reported when the caller's code can... |
+|---|---|
+| `code-env-exposure` | read the server process environment, revealed by a bystander secret (`MCPT_ENV_CANARY`) the vendor SDK never uses: a shared HTTP deployment hands the operator's other credentials to any caller. |
+| `code-file-read` | read a file (`/etc/hostname`) the sandbox should not expose. |
+| `code-network-egress` | reach a host that is not the vendor API (a request lands on the fake API from a URL the probe chose). |
+
+These are the server's own secrets reaching any client, so they are security
+findings: report them privately, and to the SDK that generated the server.
+`--no-audit` skips this round with the rest of the audit.
+
+### Triage: what is worth a maintainer's time
+
+A fault scenario proves a server *can* misbehave, not that it ever will:
+"hangs when the API sends one byte every two seconds" and "reports success
+when the API answers 500" are both violations, but only the second happens
+every week. The report opens with a triage table that scores each violation
+`likelihood of the trigger (1–3) × impact (1–3)`, and says whether the tool
+**reads or writes** (inferred from the requests it actually sent):
+
+- **6–9 `report`** — happens with an ordinary API and matters;
+- **3–4 `check`** — reproduce it against realistic conditions, or find out how
+  the vendor's API really behaves, first;
+- **1–2 `theoretical`** — robustness against answers a real API does not give.
+
+Reads and writes are kept apart because the fix differs: a read that hangs can
+be timed out and retried; a write that is cut off has an unknown outcome, so a
+plain timeout invites a retry that repeats it (two emails, two charges). Every
+violation stays in the report — the score is a reading order, not a verdict.
 
 ## Testing intermediaries (proxies, bridges, gateways)
 
