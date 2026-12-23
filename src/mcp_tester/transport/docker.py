@@ -13,6 +13,9 @@ to the Internet, so every outbound call fails locally.
 * HTTP: a user-defined bridge network created with ``--internal`` (no
   gateway, no NAT: containers cannot reach the outside world, but the host
   can reach them on the bridge); one shared container, reached at its IP.
+  Each tester process gets its own network: the fake API answers for the
+  vendor host names as network aliases, so two runs on one network would
+  each reach the other's fake API (and its CA) half of the time.
 
 Always: memory and CPU caps, a PID limit, all capabilities dropped,
 ``no-new-privileges``, read-only root filesystem with a tmpfs on /tmp, and
@@ -35,8 +38,8 @@ from dataclasses import dataclass, field
 
 from .stdio import StdioConfig
 
-INTERNAL_NETWORK = "mcpt-internal"
 RUN_ID = f"{os.getpid()}-{uuid.uuid4().hex[:6]}"
+INTERNAL_NETWORK = f"mcpt-internal-{RUN_ID}"
 LABEL = "io.mcp-tester.run"
 
 _prefix: list[str] | None = None
@@ -78,12 +81,13 @@ def docker_kill(name: str) -> None:
 
 
 def cleanup_run() -> None:
-    """Remove every container started by this tester process."""
+    """Remove every container started by this tester process, then its network."""
     try:
         r = docker(["ps", "-aq", "--filter", f"label={LABEL}={RUN_ID}"], timeout=30)
         ids = r.stdout.split()
         if ids:
             docker(["rm", "-f", *ids], timeout=60)
+        docker(["network", "rm", INTERNAL_NETWORK], timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         pass
 
@@ -94,7 +98,8 @@ def ensure_internal_network(name: str = INTERNAL_NETWORK) -> None:
         if r.stdout.strip() != "true":
             raise RuntimeError(f"docker network {name!r} exists but is not --internal; refusing to use it")
         return
-    r = docker(["network", "create", "--internal", "--label", "io.mcp-tester=1", name], timeout=30)
+    r = docker(["network", "create", "--internal", "--label", "io.mcp-tester=1", "--label", f"{LABEL}={RUN_ID}",
+                name], timeout=30)
     if r.returncode != 0:
         raise RuntimeError(f"cannot create docker network {name}: {r.stderr.strip()}")
 

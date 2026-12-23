@@ -1,4 +1,5 @@
 """Unit tests for the pieces that do not need a server."""
+import subprocess
 
 from mcp_tester.client.jsonrpc import classify, encode, id_key
 from mcp_tester.fuzz.values import invalid_variants, minimal_instance
@@ -83,3 +84,21 @@ def test_version_matches_pyproject():
     from mcp_tester import __version__
     pyproject = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text())
     assert pyproject["project"]["version"] == __version__
+
+
+def test_each_tester_process_gets_its_own_internal_network(monkeypatch):
+    # The fake API answers for the vendor host names as network aliases: two
+    # runs sharing one network would each resolve the other's fake API.
+    from mcp_tester.transport import docker as d
+
+    assert d.INTERNAL_NETWORK == f"mcpt-internal-{d.RUN_ID}"
+    calls = []
+
+    def fake_docker(args, timeout=60.0):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "abc123\n" if args[0] == "ps" else "", "")
+
+    monkeypatch.setattr(d, "docker", fake_docker)
+    d.cleanup_run()
+    assert calls[-2][:2] == ["rm", "-f"]
+    assert calls[-1] == ["network", "rm", d.INTERNAL_NETWORK]
