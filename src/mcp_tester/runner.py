@@ -28,15 +28,18 @@ class RunReport:
     tester_version: str = __version__
     spec_version: str = spec.MODERN_VERSION
     options: dict = field(default_factory=dict)
+    transport: str = "stdio"
+    sdk: dict | None = None  # the SDK some findings come from (report/origin.py)
 
     def all_findings(self) -> list[Finding]:
         out = [f for r in self.results for f in r.findings] + self.invariant_findings + self.fuzz_findings
         return sorted(out, key=lambda f: (f.severity.rank, f.check_id))
 
-    def counts(self) -> dict[str, int]:
+    def counts(self, origin: str | None = None) -> dict[str, int]:
         c = {s.value: 0 for s in Severity}
         for f in self.all_findings():
-            c[f.severity.value] += 1
+            if origin in (None, f.origin):
+                c[f.severity.value] += 1
         return c
 
 
@@ -79,7 +82,8 @@ def run(target: Target, config: RunConfig, *, era: str = "auto", checks: list[st
         skip: list[str] | None = None, fuzz: bool = True, fuzz_examples: int = 60, fuzz_seed: int | None = 0,
         fuzz_targets: list[str] | None = None, quiet: bool = False) -> RunReport:
     t0 = time.monotonic()
-    report = RunReport(target=target.describe(), started=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+    report = RunReport(target=target.describe(), started=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                       transport=target.kind)
     report.options = {"era": era, "checks": checks, "skip": skip, "fuzz": fuzz, "fuzz_examples": fuzz_examples,
                       "fuzz_seed": fuzz_seed, "timeout": target.timeout,
                       "exclude_tools": config.exclude_tools}

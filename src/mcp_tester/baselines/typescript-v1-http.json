@@ -1,0 +1,164 @@
+{
+ "name": "typescript-v1",
+ "sdk": "@modelcontextprotocol/sdk",
+ "version": "1.32.3",
+ "transport": "http",
+ "findings": [
+  [
+   "legacy",
+   "cancel.in-flight",
+   "should",
+   "After notifications/cancelled, the server still sent <n> message(s) (response) for the cancelled request."
+  ],
+  [
+   "legacy",
+   "fuzz.envelope",
+   "must",
+   "Minimal case: no response to request id <n> (server still alive)."
+  ],
+  [
+   "legacy",
+   "http.batch",
+   "should",
+   "A batch body was processed (HTTP <n>); batching is not part of MCP since <n><n><n> and the body MUST be a single message."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request",
+   "should",
+   "No error response to an empty JSON array; the message was silently ignored."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request",
+   "should",
+   "Wrong error code for a bare JSON number: <n> instead of <n>."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request",
+   "should",
+   "Wrong error code for a request whose method is a number (no id): <n> instead of <n>."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request",
+   "should",
+   "Wrong error code for an object that is neither request nor notification: <n> instead of <n>."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request-with-id",
+   "should",
+   "The HTTP request carrying a request whose method is a number (id <s>) was answered with HTTP <n> but no JSON-RPC response for that id (a JSON-RPC error with id null although the id was readable)."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request-with-id",
+   "should",
+   "The HTTP request carrying a request whose params is a string (id <s>) was answered with HTTP <n> but no JSON-RPC response for that id (a JSON-RPC error with id null although the id was readable)."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request-with-id",
+   "should",
+   "The HTTP request carrying a request whose params is an array (id <s>) was answered with HTTP <n> but no JSON-RPC response for that id (a JSON-RPC error with id null although the id was readable)."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request-with-id",
+   "should",
+   "The HTTP request carrying a request without method (id <s>) was answered with HTTP <n> but no JSON-RPC response for that id (a JSON-RPC error with id null although the id was readable)."
+  ],
+  [
+   "legacy",
+   "legacy.request-before-initialize",
+   "suspicious",
+   "tools/list was processed before initialize."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "prompts/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "prompts/list with a numeric cursor returned code <n> instead of <n>."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "prompts/list with an object cursor returned code <n> instead of <n>."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/list with a numeric cursor returned code <n> instead of <n>."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/list with an object cursor returned code <n> instead of <n>."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/templates/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/templates/list with a numeric cursor returned code <n> instead of <n>."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/templates/list with an object cursor returned code <n> instead of <n>."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "tools/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "tools/list with a numeric cursor returned code <n> instead of <n>."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "tools/list with an object cursor returned code <n> instead of <n>."
+  ],
+  [
+   "legacy",
+   "robust.extra-fields",
+   "should",
+   "The HTTP request carrying a request with an unknown top-level member (id <n>) was answered with HTTP <n> but no JSON-RPC response for that id (a JSON-RPC error with id null although the id was readable)."
+  ],
+  [
+   "legacy",
+   "tools.call-unknown",
+   "should",
+   "Unknown tool <s> produced a tool result with isError instead of a JSON-RPC error."
+  ]
+ ]
+}

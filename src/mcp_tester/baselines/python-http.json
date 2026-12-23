@@ -1,0 +1,128 @@
+{
+ "name": "python",
+ "sdk": "mcp",
+ "version": "2.4.1",
+ "transport": "http",
+ "findings": [
+  [
+   "legacy",
+   "cancel.in-flight",
+   "should",
+   "After notifications/cancelled, the server still sent <n> message(s) (response) for the cancelled request."
+  ],
+  [
+   "legacy",
+   "jsonrpc.invalid-request-with-id",
+   "should",
+   "The HTTP request carrying a request without method (id <s>) was answered with HTTP <n> but no JSON-RPC response for that id (a JSON-RPC error with id null although the id was readable)."
+  ],
+  [
+   "legacy",
+   "legacy.request-before-initialize",
+   "should",
+   "The HTTP request carrying tools/list before initialize (id <n>) was answered with HTTP <n> but no JSON-RPC response for that id (a JSON-RPC error with id null although the id was readable)."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "prompts/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/templates/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "pagination.invalid-cursor",
+   "should",
+   "tools/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "legacy",
+   "robust.unicode",
+   "should",
+   "No response to a request whose string id contains a lone high surrogate (escaped)."
+  ],
+  [
+   "legacy",
+   "robust.unicode",
+   "should",
+   "No response to a request whose string id contains a lone low surrogate (escaped)."
+  ],
+  [
+   "legacy",
+   "tools.call-unknown",
+   "should",
+   "Unknown tool <s> produced a tool result with isError instead of a JSON-RPC error."
+  ],
+  [
+   "modern",
+   "http.header-mismatch",
+   "must",
+   "MCP-Protocol-Version <n><n><n> for a <n><n><n> body: right status (<n>) but JSON-RPC error code <n> instead of <n>."
+  ],
+  [
+   "modern",
+   "jsonrpc.invalid-request-with-id",
+   "should",
+   "The HTTP request carrying a request without method (id <s>) was answered with HTTP <n> but no JSON-RPC response for that id (a JSON-RPC error with id null although the id was readable)."
+  ],
+  [
+   "modern",
+   "meta.required-fields",
+   "must",
+   "tools/list with _meta with a numeric protocolVersion returned code <n> instead of <n>."
+  ],
+  [
+   "modern",
+   "pagination.invalid-cursor",
+   "should",
+   "prompts/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "modern",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "modern",
+   "pagination.invalid-cursor",
+   "should",
+   "resources/templates/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "modern",
+   "pagination.invalid-cursor",
+   "should",
+   "tools/list with a bogus cursor string returned a result instead of an error."
+  ],
+  [
+   "modern",
+   "robust.unicode",
+   "should",
+   "No response to a request whose string id contains a lone high surrogate (escaped)."
+  ],
+  [
+   "modern",
+   "robust.unicode",
+   "should",
+   "No response to a request whose string id contains a lone low surrogate (escaped)."
+  ],
+  [
+   "modern",
+   "tools.call-unknown",
+   "should",
+   "Unknown tool <s> produced a tool result with isError instead of a JSON-RPC error."
+  ]
+ ]
+}

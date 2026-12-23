@@ -178,6 +178,7 @@ class Finding:
     observed: str | None = None
     reproducer: Reproducer | None = None
     source: str = "check"  # check | invariant | fuzz
+    origin: str = "server"  # server | sdk (a minimal server on the same SDK gives it too, see origin.py)
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -195,6 +196,7 @@ class Finding:
             "expected": self.expected,
             "observed": self.observed,
             "source": self.source,
+            "origin": self.origin,
             "extra": self.extra,
             "reproducer": self.reproducer.to_dict() if self.reproducer else None,
         }
