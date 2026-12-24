@@ -37,7 +37,10 @@ advances...) every tool is called once and checked for:
 - the API key (a random canary) coming back;
 - failures reported as success;
 - unbounded output;
-- the key sent to another host after a redirect;
+- an answer shortly after `--hang-timeout` (`slow-answer`): the tool has a limit
+  of its own, so it is informational, not a hang;
+- the key sent to another host after a redirect (for a Worker, with the setting
+  that stops it when an old `compatibility_date` is the cause);
 - `unbounded-pagination`: in the `pagination-loop` scenario, the API keeps
   pointing at the same page and the server makes more than 50 requests to one
   path.

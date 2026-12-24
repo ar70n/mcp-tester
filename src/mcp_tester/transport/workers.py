@@ -71,6 +71,13 @@ SYSTEM_CA = "/etc/ssl/certs/ca-certificates.crt"
 FILES_IN_CONTAINER = "/mcpt-worker"
 # wrangler restarts a workerd that died and goes on; for the tester that is a crash of the server.
 CRASH_MARKER = "The Workers runtime crashed unexpectedly"
+# What workerd itself prints when it dies of an uncaught C++ exception. Older wranglers print nothing of their own.
+RUNTIME_FATAL = "Fatal uncaught kj::Exception"
+# workerd keeps the Authorization header on a redirect to another origin, unless the project opts in to
+# removing it with a compatibility date or flag (workerd's compatibility-date.capnp).
+STRIP_AUTH_DATE = "2025-09-01"
+STRIP_AUTH_FLAG = "strip_authorization_on_cross_origin_redirect"
+RETAIN_AUTH_FLAG = "retain_authorization_on_cross_origin_redirect"
 
 
 @dataclass
@@ -137,6 +144,16 @@ def dotenv(env: dict[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _long_options(args: list[str]) -> list[tuple[str, str]]:
+    """``--name value`` and ``--name=value`` pairs."""
+    out = []
+    for i, a in enumerate(args):
+        if a.startswith("--"):
+            name, eq, value = a.partition("=")
+            out.append((name, value if eq else args[i + 1] if i + 1 < len(args) else ""))
+    return out
+
+
 CA_FILES = ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
             "/etc/ssl/cert.pem")
 
@@ -169,7 +186,8 @@ class WorkerProject:
                               f"directory of the Worker, or name its configuration with --worker-config")
         config = opts.configs[0] if opts.configs else next(n for n in CONFIG_NAMES if (self.directory / n).is_file())
         # The project's own port: OAuth resource URLs and Host allowlists of a development setup name it.
-        port = (load_config(self.directory / config).get("dev") or {}).get("port")
+        self.config = load_config(self.directory / config)
+        port = (self.config.get("dev") or {}).get("port")
         self.port = port if isinstance(port, int) and port > 0 else DEFAULT_PORT
         self.root = workspace_root(self.directory)
         if any(c in str(self.root) for c in ',:"\\'):  # separators of overlay's mount options
@@ -181,6 +199,41 @@ class WorkerProject:
         self.volumes: list[str] = []
         self._image = DEFAULT_IMAGE
         atexit.register(self.cleanup)
+
+    def compatibility(self) -> tuple[str | None, list[str]]:
+        """Compatibility date and flags the Worker runs with: ``wrangler dev``
+        arguments, then the environment's section, then the top level."""
+        env = (self.config.get("env") or {}).get(self.opts.environment) or {}
+        date = env.get("compatibility_date", self.config.get("compatibility_date"))
+        flags = list(env.get("compatibility_flags", self.config.get("compatibility_flags")) or [])
+        for name, value in _long_options(self.opts.args):
+            if name == "--compatibility-date":
+                date = value
+            elif name in ("--compatibility-flags", "--compatibility-flag"):
+                flags.append(value)
+        return (str(date) if date else None), flags
+
+    def keeps_authorization_on_redirect(self) -> bool:
+        date, flags = self.compatibility()
+        if STRIP_AUTH_FLAG in flags:
+            return False
+        return RETAIN_AUTH_FLAG in flags or (date is not None and date < STRIP_AUTH_DATE)
+
+    def workerd_version(self) -> str | None:
+        """The runtime the project's wrangler starts."""
+        home = self.wrangler.resolve().parents[1]  # node_modules/wrangler; pnpm links it into its store
+        for d in (home, *home.parents):
+            f = d / "node_modules" / "workerd" / "package.json"
+            if f.is_file():
+                return json.loads(f.read_text("utf-8")).get("version")
+            if d == self.root:
+                break
+        return None
+
+    def describe_runtime(self) -> str:
+        date, flags = self.compatibility()
+        return (f"workerd {self.workerd_version() or 'unknown version'}; compatibility date {date or 'not set'}"
+                + (f"; flags: {', '.join(flags)}" if flags else ""))
 
     def dev_argv(self, port: int) -> list[str]:
         argv = ["node", str(self.wrangler), "dev"]
@@ -276,7 +329,8 @@ def worker_http(project: WorkerProject, env: dict[str, str], opts: DockerOptions
     opts.extra = [*extra, *opts.extra]
     server = dockerize(inner, opts, http=True)
     server.display = project.describe()
-    http = HttpConfig(url="", server=server, ready_timeout=120.0, ready_http=True, crash_marker=CRASH_MARKER,
+    http = HttpConfig(url="", server=server, ready_timeout=120.0, ready_http=True,
+                      crash_markers=(RUNTIME_FATAL, CRASH_MARKER),
                       ready_below_500=bool(project.opts.background),
                       extra_headers=localhost_headers(headers, port))
     attach_http(http, server, port, path)

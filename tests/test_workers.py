@@ -84,6 +84,57 @@ def test_a_project_that_cannot_run_says_what_to_do(project, tmp_path):
         w.WorkerProject(w.WorkerOptions(str(project)))
 
 
+def _worker(project, config: str, **kw) -> w.WorkerProject:
+    (project / "wrangler.jsonc").write_text(config)
+    return w.WorkerProject(w.WorkerOptions(str(project), **kw))
+
+
+def test_compatibility_date_and_flags_decide_the_redirect_behaviour(project):
+    old = '"compatibility_date": "2025-03-10"'
+    assert _worker(project, f"{{{old}}}").keeps_authorization_on_redirect()
+    assert not _worker(project, '{"compatibility_date": "2025-09-01"}').keeps_authorization_on_redirect()
+    assert not _worker(project, "{}").keeps_authorization_on_redirect()  # wrangler picks a recent date
+    flag = f'"compatibility_flags": ["{w.STRIP_AUTH_FLAG}"]'
+    assert not _worker(project, f"{{{old}, {flag}}}").keeps_authorization_on_redirect()
+    retain = f'"compatibility_flags": ["{w.RETAIN_AUTH_FLAG}"]'
+    assert _worker(project, f'{{"compatibility_date": "2026-01-01", {retain}}}').keeps_authorization_on_redirect()
+    # what is given for the environment, or to wrangler dev, wins
+    env = f'{{{old}, "env": {{"prod": {{"compatibility_date": "2026-01-01"}}}}}}'
+    assert not _worker(project, env, environment="prod").keeps_authorization_on_redirect()
+    for args in (["--compatibility-date=2026-01-01"], ["--compatibility-date", "2026-01-01"]):
+        assert not _worker(project, f"{{{old}}}", args=args).keeps_authorization_on_redirect()
+
+
+def test_the_report_names_the_runtime(project):
+    p = _worker(project, '{"compatibility_date": "2025-03-10", "compatibility_flags": ["nodejs_compat"]}')
+    assert p.workerd_version() is None
+    pkg = project.parents[1] / "node_modules" / "workerd" / "package.json"
+    pkg.parent.mkdir(parents=True)
+    pkg.write_text('{"version": "1.20260116.0"}')
+    assert p.describe_runtime() == "workerd 1.20260116.0; compatibility date 2025-03-10; flags: nodejs_compat"
+
+
+def test_workerd_of_a_pnpm_store(project):
+    root = project.parents[1]
+    store = root / "node_modules" / ".pnpm" / "wrangler@4" / "node_modules"
+    (store / "workerd").mkdir(parents=True)
+    (store / "workerd" / "package.json").write_text('{"version": "1.2"}')
+    shutil.move(root / "node_modules" / "wrangler", store / "wrangler")
+    (root / "node_modules" / "wrangler").symlink_to(store / "wrangler")
+    assert _worker(project, "{}").workerd_version() == "1.2"
+
+
+def test_redirect_fix_names_the_setting_only_when_it_is_the_cause(project):
+    from mcp_tester.upstream.runner import redirect_fix
+    old = _worker(project, '{"compatibility_date": "2025-03-10"}')
+    auth = {"headers": {"Authorization": "Bearer k3y"}}
+    fix = redirect_fix(old, auth, "k3y")
+    assert "2025-03-10" in fix and w.STRIP_AUTH_DATE in fix and w.STRIP_AUTH_FLAG in fix
+    assert redirect_fix(old, {"headers": {"x-api-key": "k3y"}}, "k3y") == ""  # the flag does not cover it
+    assert redirect_fix(_worker(project, '{"compatibility_date": "2026-01-01"}'), auth, "k3y") == ""
+    assert redirect_fix(None, auth, "k3y") == ""
+
+
 def test_env_file_quotes_every_value():
     assert w.dotenv({"A": "x # y", "B": "it's", "C": "'`"}) == "A='x # y'\nB=`it's`\nC=\"'`\"\n"
     with pytest.raises(SystemExit, match="--env D"):
@@ -197,7 +248,7 @@ def test_ready_waits_for_a_backend_behind_the_worker(tmp_path):
 
 
 def test_a_runtime_restarted_by_its_supervisor_is_a_crash(tmp_path):
-    srv = _slow_server(tmp_path, crash_at=2, crash_marker="RUNTIME CRASHED")
+    srv = _slow_server(tmp_path, crash_at=2, crash_markers=("another", "RUNTIME CRASHED"))
     try:
         srv.start()
         assert srv.alive()
