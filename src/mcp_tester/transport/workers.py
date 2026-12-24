@@ -137,12 +137,20 @@ def dotenv(env: dict[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+CA_FILES = ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/cert.pem")
+
+
 def system_ca_pem() -> str:
-    ctx = ssl.create_default_context()
-    certs = ctx.get_ca_certs(binary_form=True)
-    if not certs:
-        raise WorkerError("no system CA certificates found on this machine (workerd does not start without them)")
-    return "".join(ssl.DER_cert_to_PEM_cert(c) for c in certs)
+    """This machine's CA bundle. It is read from the file, not from an SSLContext: a context does not list
+    the certificates of a directory, which is all that some Python builds are configured with."""
+    paths = ssl.get_default_verify_paths()
+    for f in (paths.cafile, *CA_FILES):
+        if f and os.path.isfile(f):
+            pem = Path(f).read_text("utf-8", errors="replace")
+            if "BEGIN CERTIFICATE" in pem:
+                return pem
+    raise WorkerError("no system CA certificates found on this machine (workerd does not start without them)")
 
 
 class WorkerProject:

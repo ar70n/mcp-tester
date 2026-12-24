@@ -90,6 +90,18 @@ def test_env_file_quotes_every_value():
         w.dotenv({"D": "'`\""})
 
 
+def test_ca_bundle_when_python_only_knows_a_directory(monkeypatch, tmp_path):
+    bundle = tmp_path / "bundle.crt"
+    bundle.write_text("-----BEGIN CERTIFICATE-----\nx\n")
+    paths = w.ssl.get_default_verify_paths()
+    monkeypatch.setattr(w.ssl, "get_default_verify_paths", lambda: paths._replace(cafile=None))
+    monkeypatch.setattr(w, "CA_FILES", (str(tmp_path / "missing"), str(bundle)))
+    assert w.system_ca_pem() == bundle.read_text()
+    monkeypatch.setattr(w, "CA_FILES", ())
+    with pytest.raises(SystemExit, match="no system CA"):
+        w.system_ca_pem()
+
+
 # ---------------------------------------------------------- the container
 def test_container_is_isolated_and_keeps_secrets_off_the_command_line(project, docker_calls):
     p = w.WorkerProject(w.WorkerOptions(str(project), configs=["wrangler.jsonc"], environment="staging",
