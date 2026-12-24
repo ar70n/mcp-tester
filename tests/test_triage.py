@@ -86,3 +86,20 @@ def test_report_has_the_triage(tmp_path):
     md = (tmp_path / "upstream.md").read_text("utf-8")
     assert "| 6 | report | silent-failure (1) | write | `send-email` |" in md
     assert classify_tools({"send-email": send}, audit, None) == {"send-email": "write"}
+
+
+def test_a_dead_workers_runtime_is_not_a_crash_of_the_project():
+    from mcp_tester.upstream.runner import runtime_crash
+    calls = [CallResult("a", {}, "crash", 1.0, problems=[("crash", "x")]),
+             CallResult("b", {}, "result", 1.0, problems=[("silent-failure", "y")])]
+    problems = [("crash", "x"), ("key-on-redirect", "z")]
+    runtime_crash(calls, problems, "Fatal uncaught")
+    assert problems == [("key-on-redirect", "z"), ("runtime-crash", "Fatal uncaught; calls lost: a")]
+    assert [c.problems for c in calls] == [[], [("silent-failure", "y")]]
+    assert verdict(score("runtime-crash", "gzip-garbage", "read")) == "theoretical"
+    assert verdict(score("runtime-crash", "500-html", "read")) == "check"  # an ordinary answer: worth a second run
+
+
+def test_a_slow_answer_is_only_informational():
+    g = triage([("slow-answer", "stall", "t", "answered after 60s")], {"t": "read"})[0]
+    assert g.verdict == "info" and "--hang-timeout" in g.to_dict()["advice"]

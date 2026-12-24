@@ -26,7 +26,10 @@ The tester runs the project's own `wrangler dev` in a container:
   thrown away.
 - **Your secrets are not used.** `.dev.vars` and `.env` are ignored; the Worker
   only gets the variables passed with `--env` (and `--secret-env`).
-- **A crash of the runtime counts as a crash**, although wrangler restarts it.
+- **A crash of the runtime is noticed**, although wrangler restarts it. In
+  `upstream`, if `workerd` itself died, it is reported once as `runtime-crash`
+  and not as a crash of your server: production does not run the version your
+  project pins. The report names that version and the compatibility date.
 
 | Option | Use |
 |---|---|

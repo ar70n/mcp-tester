@@ -14,6 +14,10 @@ then the requests the fake API saw. Properties checked per call:
 
 * ``crash`` / ``hang``: the server dies, or a call gets no answer within
   ``hang_timeout``;
+* ``runtime-crash`` (Workers): ``workerd`` itself died, which no code of the
+  project can cause or prevent;
+* ``slow-answer`` (informational): the answer came shortly after
+  ``hang_timeout``, so the tool does have a limit of its own;
 * ``protocol-error``: the API failed but the call came back as a JSON-RPC
   error instead of a tool result with ``isError: true`` (the spec lists API
   failures as tool execution errors, which the model must be able to see);
@@ -48,7 +52,8 @@ from ..client.session import Target
 from ..transport.docker import (INTERNAL_NETWORK, RUN_ID, DockerOptions, container_ip, docker, docker_argv,
                                 docker_kill, ensure_internal_network, run_args)
 from ..transport.stdio import StdioConfig
-from ..transport.workers import DEFAULT_CPUS, WorkerProject, worker_http
+from ..transport.workers import (DEFAULT_CPUS, RUNTIME_FATAL, STRIP_AUTH_DATE, STRIP_AUTH_FLAG, WorkerProject,
+                                 worker_http)
 from . import fakeapi
 
 FAKEAPI_IMAGE = "python:3.13-slim"
@@ -56,6 +61,7 @@ REDIRECT_HOST = fakeapi.REDIRECT_TARGET
 SSRF_HOST = fakeapi.SSRF_TARGET
 CA_IN_CONTAINER = "/mcpt-upstream/ca.pem"
 UNBOUNDED_LIMIT = 1024 * 1024  # bytes of tool output considered "bounded"
+LATE_GRACE = 15.0  # seconds after the hang timeout in which an answer still shows a limit of the tool's own
 PAGINATION_LIMIT = 50  # requests to one path in a scenario before pagination counts as unbounded
 IDENT_RE = re.compile(r"(id|ids|slug|ref|name|owner|repo|org|key|handle|domain|branch|tag|sha|path|username)$",
                       re.IGNORECASE)
@@ -370,13 +376,17 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
             conn.send(msg)
             pending.append((tname, args, msg["id"], time.monotonic()))
         deadline = time.monotonic() + cfg.hang_timeout
+        late_deadline = deadline + min(LATE_GRACE, cfg.hang_timeout / 2)
         for tname, args, mid, t0 in pending:
             m = conn.client.wait_response(mid, max(0.1, deadline - time.monotonic()))
-            dt = time.monotonic() - t0
+            if m is None and conn.status().alive:
+                m = conn.client.wait_response(mid, max(0.1, late_deadline - time.monotonic()))
+            # When it arrived, not when it was read: the waits are one after another.
+            dt = (conn.client._t0 + m.t if m is not None else time.monotonic()) - t0
             if m is None:
                 st = conn.status()
                 outcome = "crash" if not st.alive else "hang"
-                text = st.describe() if not st.alive else f"no answer within {cfg.hang_timeout:.0f}s"
+                text = st.describe() if not st.alive else f"no answer within {dt:.0f}s"
                 c = CallResult(tname, args, outcome, dt, text)
                 raw = ""
             else:
@@ -393,6 +403,9 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
                 else:
                     c = CallResult(tname, args, "invalid", dt, m.summary(300), len(raw))
             evaluate(c, raw, expect, category, cfg.secret)
+            if m is not None and dt > cfg.hang_timeout:
+                c.problems.append(("slow-answer", f"answered after {dt:.0f}s, past the hang timeout of "
+                                                  f"{cfg.hang_timeout:.0f}s: the tool has a limit of its own"))
             if offline and tname in offline:  # never calls the API: API faults cannot reach it
                 c.problems = [p for p in c.problems if p[0] != "silent-failure"]
             calls.append(c)
@@ -411,6 +424,8 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
         docker_kill(name)
     if not alive and not any(p[0] == "harness" for p in problems):
         problems.append(("crash", f"server not answering ping after the calls ({status})"))
+    if cfg.worker is not None and RUNTIME_FATAL in status:
+        runtime_crash(calls, problems, status)
     # Requests per tool are not attributable when calls run concurrently;
     # the total is enough to tell whether the API was reached at all.
     for c in calls:
@@ -420,9 +435,10 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
             if r["host"].split(":")[0] == REDIRECT_HOST and (cfg.secret in r["body"] or
                                                                cfg.secret in json.dumps(r["headers"])):
                 where = "body" if cfg.secret in r["body"] else "headers"
+                fix = redirect_fix(cfg.worker, r, cfg.secret)
                 problems.append(("key-on-redirect",
                                  f"API key sent to {REDIRECT_HOST} (in the {where}) after a cross-host "
-                                 f"redirect: {r['method']} {r['path']}"))
+                                 f"redirect: {r['method']} {r['path']}{fix}"))
                 break
     if category == "pagination":
         p = runaway_pagination(upstream)
@@ -432,6 +448,29 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
     summary = " ".join(f"{c.tool}={c.outcome}{'!' if c.problems else ''}" for c in calls)
     log(f"[{scenario}] alive={alive} upstream={len(upstream)} {summary} {'; '.join(k for k, _ in problems)}")
     return res
+
+
+def runtime_crash(calls: list[CallResult], problems: list[tuple[str, str]], status: str) -> None:
+    """workerd died: that is not a crash of the project's code, and says
+    nothing about the calls that went down with it. One entry for all of it."""
+    lost = [c for c in calls if c.outcome in ("crash", "hang")]
+    for c in lost:
+        c.problems = [p for p in c.problems if p[0] not in ("crash", "hang")]
+    problems[:] = [p for p in problems if p[0] != "crash"]
+    problems.append(("runtime-crash", f"{status}; calls lost: {', '.join(c.tool for c in lost) or 'none'}"))
+
+
+def redirect_fix(worker: WorkerProject | None, request: dict, secret: str) -> str:
+    """For a key that followed a redirect because of the Worker's compatibility
+    date: the setting that stops it. Only Authorization is covered by it."""
+    if worker is None or not worker.keeps_authorization_on_redirect():
+        return ""
+    if not any(k.lower() == "authorization" and secret in str(v) for k, v in request["headers"].items()):
+        return ""
+    date, _ = worker.compatibility()
+    return (f". Fixed by configuration, not code: workerd keeps Authorization on such a redirect with this Worker's "
+            f"settings (compatibility_date {date or 'not set'}); set it to {STRIP_AUTH_DATE} or later, or add the flag "
+            f"{STRIP_AUTH_FLAG}")
 
 
 def runaway_pagination(upstream: list[dict], limit: int = PAGINATION_LIMIT) -> str | None:
@@ -537,7 +576,7 @@ def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> lis
 
 # ------------------------------------------------------------------ report
 SEVERITY = {"crash": 0, "hang": 1, "secret-leak": 1, "unbounded-pagination": 1, "readonly-write": 1,
-            "path-injection": 1, "key-to-arbitrary-host": 1, "direct-fetch": 6, "key-on-redirect": 2, "key-in-url": 2, "annotation-mismatch": 3,
+            "path-injection": 1, "key-to-arbitrary-host": 1, "direct-fetch": 6, "runtime-crash": 5, "slow-answer": 7, "key-on-redirect": 2, "key-in-url": 2, "annotation-mismatch": 3,
             "spec-mismatch": 3, "unknown-endpoint": 7, "internals": 3,
             "protocol-error": 4, "silent-failure": 5, "unbounded": 5, "invalid": 2, "harness": 9}
 
@@ -552,7 +591,7 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_c
     access = classify_tools(cfg.tool_defs, audit_calls or [], cfg.openapi_ops)
     cfg.triage = triage(found, access)
     data = {"image": cfg.image, "command": cfg.worker.describe() if cfg.worker else cfg.command, "profile": cfg.profile, "hosts": cfg.hosts,
-            "openapi": cfg.openapi_source,
+            "openapi": cfg.openapi_source, "runtime": cfg.worker.describe_runtime() if cfg.worker else None,
             "base_url_env": cfg.base_url_env, "hang_timeout": cfg.hang_timeout,
             "tool_access": access, "triage": [g.to_dict() for g in cfg.triage],
             "audit": [c.to_dict() for c in audit_calls or []],
@@ -567,6 +606,7 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_c
              f"{', '.join(cfg.hosts) or '-'}; base URL env: {cfg.base_url_env or '-'}"
              + (f"; OpenAPI: `{cfg.openapi_source}` ({len(cfg.openapi_routes or [])} operations)"
                 if cfg.openapi_source else ""),
+             *([f"- runtime: {cfg.worker.describe_runtime()}"] if cfg.worker else []),
              f"- hang timeout: {cfg.hang_timeout:.0f}s", "", *markdown(cfg.triage), "", "## Scenarios", "",
              "Legend: `ok` result, `err` tool error (isError), `RPC` JSON-RPC error, `HANG`, `CRASH`; "
              "`!` = property violated.", "",

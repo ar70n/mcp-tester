@@ -226,7 +226,7 @@ class HttpConfig:
     # The port opens before the server can answer (wrangler dev holds requests until the Worker is up):
     # ready means that an HTTP request got an answer, whatever its status.
     ready_http: bool = False
-    crash_marker: str | None = None  # output that means the server died although its supervisor lives on
+    crash_markers: tuple[str, ...] = ()  # output that means the server died although its supervisor lives on
     ready_below_500: bool = False  # ...and that the MCP endpoint does not answer 5xx (a proxy whose backend starts)
 
     def describe(self) -> str:
@@ -279,7 +279,7 @@ class HttpServerProcess:
                 n += 1
                 if n > MAX_STDERR_LINES:
                     continue
-                if self.config.crash_marker and self.config.crash_marker in text and proc is self.proc:
+                if self.crashed is None and proc is self.proc and any(m in text for m in self.config.crash_markers):
                     self.crashed = text
                 with self._lock:
                     self.stderr_tail.append(text)

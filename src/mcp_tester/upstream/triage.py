@@ -85,9 +85,10 @@ IMPACT: dict[str, int] = {
     "key-in-url": MEDIUM, "spec-mismatch": MEDIUM,
     "silent-failure": LOW,  # MEDIUM for writes: the model believes that something was done
     "annotation-mismatch": LOW, "protocol-error": LOW, "internals": LOW, "unbounded": LOW,
+    "runtime-crash": LOW,  # production runs Cloudflare's current runtime, not the version the project pins
 }
 # Not violations of the server: listed in the report, never scored.
-INFORMATIONAL = {"harness", "unknown-endpoint", "direct-fetch"}
+INFORMATIONAL = {"harness", "slow-answer", "unknown-endpoint", "direct-fetch"}
 
 WRITE_WORDS = {"create", "add", "insert", "update", "edit", "modify", "patch", "set", "put", "upsert", "replace",
                "delete", "remove", "destroy", "drop", "clear", "purge", "send", "resend", "post", "publish", "reply",
@@ -184,6 +185,11 @@ def advice(kind: str, scenarios: list[str], access: str) -> str:
     """What a maintainer will ask first."""
     if kind in ("crash", "hang") and scenarios and set(scenarios) <= LOAD:
         return "every tool was called at once: confirm it with a single --tool"
+    if kind == "runtime-crash":
+        return ("workerd died, not the project's code, and production does not run the version pinned here: repeat it "
+                "with the latest wrangler. The calls lost with it are not judged")
+    if kind == "slow-answer":
+        return "not a hang: raise --hang-timeout above the tool's own limit"
     if kind == "secret-leak" and set(scenarios) == {"400-echo-headers"}:
         return "only matters if the vendor's API really echoes the request headers"
     if kind == "hang":
