@@ -48,6 +48,7 @@ from ..client.session import Target
 from ..transport.docker import (INTERNAL_NETWORK, RUN_ID, DockerOptions, container_ip, docker, docker_argv,
                                 docker_kill, ensure_internal_network, run_args)
 from ..transport.stdio import StdioConfig
+from ..transport.workers import DEFAULT_CPUS, WorkerProject, worker_http
 from . import fakeapi
 
 FAKEAPI_IMAGE = "python:3.13-slim"
@@ -126,8 +127,8 @@ class FakeApiContainer:
         with urllib.request.urlopen(req, timeout=20) as resp:
             return json.loads(resp.read() or b"null")
 
-    def configure(self, scenario: str, profile: str) -> None:
-        self.control("POST", "/config", {"scenario": scenario, "profile": profile})
+    def configure(self, scenario: str, profile: str, healthy: list[str] | None = None) -> None:
+        self.control("POST", "/config", {"scenario": scenario, "profile": profile, "healthy": healthy or []})
 
     def requests(self) -> list[dict]:
         return self.control("GET", "/requests")
@@ -276,6 +277,9 @@ class UpstreamConfig:
     audit: bool = True
     openapi_ops: list | None = None
     read_only: bool = False
+    healthy: list[str] = field(default_factory=list)  # API paths (globs) that no scenario breaks
+    # A Cloudflare Worker (transport/workers.py) instead of image + command; always over HTTP.
+    worker: WorkerProject | None = None
     audit_problems: int = 0  # set by run_all
     tool_defs: dict[str, dict] = field(default_factory=dict)  # name -> tool, as listed by the server
     triage: list = field(default_factory=list)  # triage.Group, set by write
@@ -293,6 +297,13 @@ def _target(cfg: UpstreamConfig, ca: Path, idx: int) -> tuple[Target, str]:
     for var, tmpl in cfg.base_url_env.items():
         env[var] = tmpl
     name = f"mcpt-up-{RUN_ID}-{idx}"
+    if cfg.worker is not None:
+        opts = DockerOptions(image=cfg.image, memory=cfg.memory, cpus=DEFAULT_CPUS, name=name,
+                             extra=["-v", f"{ca}:{CA_IN_CONTAINER}:ro", *cfg.extra_docker])
+        headers = {k: v.replace("{secret}", cfg.secret or "") for k, v in cfg.headers.items()}
+        http = worker_http(cfg.worker, env, opts, cfg.http_port, cfg.http_path, headers, ca=ca)
+        return Target(None, timeout=20.0, startup_timeout=60.0, http=http,
+                      secrets=[("api key", cfg.secret)] if cfg.secret else []), name
     opts = DockerOptions(image=cfg.image, network="internal", memory=cfg.memory, name=name,
                          extra=["-v", f"{ca}:{CA_IN_CONTAINER}:ro", *cfg.extra_docker])
     inner = StdioConfig(command=cfg.command, env=env)
@@ -311,6 +322,21 @@ def _target(cfg: UpstreamConfig, ca: Path, idx: int) -> tuple[Target, str]:
     return Target(sc, timeout=20.0, startup_timeout=60.0, secrets=secrets), name
 
 
+def _why(conn, target: Target) -> str:
+    """Why there was no initialize result: the HTTP answer, or what the server printed last."""
+    parts = [conn.status().describe()]
+    if target.http is not None:
+        from ..transport.http import _SERVERS
+        ex = conn.transport.last_request_exchange()
+        if ex is not None:
+            challenge = ex.header("www-authenticate")
+            parts.append(ex.summary(300) + (f" [WWW-Authenticate: {challenge[:300]}]" if challenge else ""))
+        srv = _SERVERS.get(id(target.http))
+        if srv is not None and (srv.start_error or ex is None or ex.status is None or ex.status >= 500):
+            parts += [srv.start_error or "", *srv.stderr_tail[-15:]]
+    return "; ".join(p for p in parts if p)
+
+
 def shlex_join(argv: list[str]) -> str:
     import shlex
     return shlex.join(argv)
@@ -319,7 +345,7 @@ def shlex_join(argv: list[str]) -> str:
 def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx: int,
                  log=print, offline: set[str] | None = None) -> ScenarioResult:
     category, expect, _ = fakeapi.SCENARIOS[scenario]
-    api.configure(scenario, cfg.profile)
+    api.configure(scenario, cfg.profile, cfg.healthy)
     target, name = _target(cfg, api.ca, idx)
     conn = None
     calls: list[CallResult] = []
@@ -327,7 +353,7 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
     try:
         conn = target.connect(era="legacy")
         if conn.initialize_response is None or conn.initialize_response.kind != "response":
-            problems.append(("harness", f"initialize failed: {conn.status().describe()}"))
+            problems.append(("harness", f"initialize failed: {_why(conn, target)}"))
             return ScenarioResult(scenario, category, expect, [], False, conn.status().describe(), api.requests(),
                                   problems)
         tools, _, err = conn.list_all("tools/list", "tools")
@@ -485,7 +511,7 @@ def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> lis
     try:
         conn = target.connect(era="legacy")
         if conn.initialize_response is None or conn.initialize_response.kind != "response":
-            log(f"[audit] initialize failed: {conn.status().describe()}")
+            log(f"[audit] initialize failed: {_why(conn, target)}")
             return []
         tools, _, _ = conn.list_all("tools/list", "tools")
         selected = [t for t in tools if (cfg.tools is None or t.get("name") in cfg.tools)
@@ -525,7 +551,7 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_c
     found += [(k, f"audit/{c.round}", c.tool, d) for c in audit_calls or [] for k, d in c.problems]
     access = classify_tools(cfg.tool_defs, audit_calls or [], cfg.openapi_ops)
     cfg.triage = triage(found, access)
-    data = {"image": cfg.image, "command": cfg.command, "profile": cfg.profile, "hosts": cfg.hosts,
+    data = {"image": cfg.image, "command": cfg.worker.describe() if cfg.worker else cfg.command, "profile": cfg.profile, "hosts": cfg.hosts,
             "openapi": cfg.openapi_source,
             "base_url_env": cfg.base_url_env, "hang_timeout": cfg.hang_timeout,
             "tool_access": access, "triage": [g.to_dict() for g in cfg.triage],
@@ -536,8 +562,8 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_c
         text = text.replace(cfg.secret, "<API-KEY>")
     (out / "upstream.json").write_text(redact(text), "utf-8")
     tools = sorted({c.tool for r in results for c in r.calls})
-    lines = [f"# Fault injection at the API boundary: `{cfg.image}`", "",
-             f"- command: `{shlex_join(cfg.command)}`", f"- profile: `{cfg.profile}`; impersonated hosts: "
+    lines = [f"# Fault injection at the API boundary: `{cfg.worker.directory.name if cfg.worker else cfg.image}`", "",
+             f"- command: `{cfg.worker.describe() if cfg.worker else shlex_join(cfg.command)}`", f"- profile: `{cfg.profile}`; impersonated hosts: "
              f"{', '.join(cfg.hosts) or '-'}; base URL env: {cfg.base_url_env or '-'}"
              + (f"; OpenAPI: `{cfg.openapi_source}` ({len(cfg.openapi_routes or [])} operations)"
                 if cfg.openapi_source else ""),

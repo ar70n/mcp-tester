@@ -223,6 +223,11 @@ class HttpConfig:
     extra_headers: dict[str, str] = field(default_factory=dict)
     docker_container: str | None = None  # name of the container to kill on shutdown (docker mode)
     resolve_url: Callable[["HttpConfig"], str] | None = None  # e.g. docker: container IP known after start
+    # The port opens before the server can answer (wrangler dev holds requests until the Worker is up):
+    # ready means that an HTTP request got an answer, whatever its status.
+    ready_http: bool = False
+    crash_marker: str | None = None  # output that means the server died although its supervisor lives on
+    ready_below_500: bool = False  # ...and that the MCP endpoint does not answer 5xx (a proxy whose backend starts)
 
     def describe(self) -> str:
         if self.server:
@@ -251,6 +256,7 @@ class HttpServerProcess:
         self._lock = threading.Lock()
         self.stderr_tail: list[str] = []
         self.start_error: str | None = None
+        self.crashed: str | None = None  # the output line with the crash marker, for this start
 
     # ------------------------------------------------------------ stderr
     def subscribe(self, t: Transcript) -> None:
@@ -263,6 +269,7 @@ class HttpServerProcess:
                 self._subscribers.remove(t)
 
     def _pump(self, stream, label: str) -> None:
+        proc = self.proc
         n = 0
         try:
             for line in iter(lambda: stream.readline(1024 * 1024), b""):
@@ -272,6 +279,8 @@ class HttpServerProcess:
                 n += 1
                 if n > MAX_STDERR_LINES:
                     continue
+                if self.config.crash_marker and self.config.crash_marker in text and proc is self.proc:
+                    self.crashed = text
                 with self._lock:
                     self.stderr_tail.append(text)
                     del self.stderr_tail[:-200]
@@ -283,11 +292,13 @@ class HttpServerProcess:
 
     # ------------------------------------------------------------ control
     def alive(self) -> bool:
-        return self.proc is not None and self.proc.poll() is None
+        return self.proc is not None and self.proc.poll() is None and self.crashed is None
 
     def status(self) -> ProcessStatus:
         if self.proc is None:
             return ProcessStatus(alive=False)
+        if self.crashed is not None:
+            return ProcessStatus(alive=False, detail=self.crashed.removeprefix("[stdout] "))
         rc = self.proc.poll()
         if rc is None:
             return ProcessStatus(alive=True)
@@ -317,7 +328,7 @@ class HttpServerProcess:
         if port:
             env.setdefault("PORT", port)
         self.unhealthy = False
-        self.start_error = None
+        self.start_error = self.crashed = None
         self.starts += 1
         self.proc = subprocess.Popen(wrapped, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, cwd=srv.cwd, env=env, start_new_session=True)
@@ -346,10 +357,26 @@ class HttpServerProcess:
                     continue
             try:
                 with socket.create_connection((host, port), timeout=1.0):
+                    pass
+                if not self.config.ready_http or self._answers_http(host, port, min(5.0, end - time.monotonic())):
                     return
             except OSError:
-                time.sleep(0.1)
-        self.start_error = f"no TCP listener on {host}:{port} after {self.config.ready_timeout:.0f}s"
+                pass
+            time.sleep(0.1)
+        what = "HTTP answer from" if self.config.ready_http else "TCP listener on"
+        self.start_error = f"no {what} {host}:{port} after {self.config.ready_timeout:.0f}s"
+
+    def _answers_http(self, host: str, port: int, timeout: float) -> bool:
+        hc = http.client.HTTPConnection(host, port, timeout=max(timeout, 0.5))
+        try:
+            headers = {"Accept": "text/event-stream", **self.config.extra_headers}
+            hc.request("GET", urlsplit(self.url).path or "/", headers=headers)
+            status = hc.getresponse().status  # headers are enough: a body may be an endless stream
+            return status < 500 or not self.config.ready_below_500
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            hc.close()
 
     def stop(self) -> None:
         if self.config.docker_container:

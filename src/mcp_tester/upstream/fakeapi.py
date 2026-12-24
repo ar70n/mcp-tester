@@ -11,7 +11,8 @@ It listens on three ports:
 * ``--http-port`` (plain HTTP) and ``--https-port`` (TLS, certificate for the
   impersonated host names): the data plane, any method and path;
 * ``--control-port``: ``POST /config {"scenario": ..., "profile": ...}``
-  selects the behaviour and clears the request log; ``POST /openapi
+  selects the behaviour and clears the request log (``"healthy"``: globs of
+  paths that keep their control answer); ``POST /openapi
   {"routes": [{"method", "template", "body"}]}`` loads the answers of the
   ``openapi`` profile; ``GET /requests`` returns
   what the server under test sent (headers and body), so the tester can check
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import fnmatch
 import json
 import re
 import socket
@@ -422,10 +424,44 @@ def _openapi_ok(method: str, path: str, body: Any) -> Any:
     return copy.deepcopy(best[1]) if best[1] is not None else {}
 
 
+PH_NOW = "2026-01-01T00:00:00Z"
+PH_ORG = {"id": "01900000-0000-7000-8000-000000000001", "name": "Acme", "slug": "acme", "created_at": PH_NOW,
+          "is_ai_data_processing_approved": True, "available_product_features": []}
+PH_TEAM = {"id": 1, "name": "Project", "timezone": "UTC", "organization": PH_ORG["id"], "uuid": PH_ORG["id"],
+           "api_token": "phc_mcpt", "created_at": PH_NOW}
+
+
+def _posthog_ok(method: str, path: str, body: Any) -> Any:
+    """PostHog API (us.posthog.com / eu.posthog.com). Only what decides which tools
+    exist and in which project: the caller, its key, organization and project. Every
+    other endpoint is a DRF list or object with the fields most entities share."""
+    p = path.split("?")[0].rstrip("/")
+    seg = p.strip("/").split("/")
+    if p.startswith("/api/users/"):
+        return {"id": 1, "uuid": PH_ORG["id"], "distinct_id": "mcpt-user", "first_name": "Mock", "last_name": "",
+                "email": "mock@example.com", "is_staff": False, "team": PH_TEAM, "organization": PH_ORG,
+                "organizations": [PH_ORG]}
+    if p.startswith("/api/personal_api_keys/"):
+        return {"id": "key-1", "label": "mcpt", "scopes": ["*"], "scoped_teams": [], "scoped_organizations": [],
+                "user_id": 1, "created_at": PH_NOW}
+    if seg[:2] == ["api", "organizations"] and len(seg) <= 3:
+        return PH_ORG if len(seg) == 3 else {"count": 1, "next": None, "previous": None, "results": [PH_ORG]}
+    if seg[:2] in (["api", "projects"], ["api", "environments"]) and len(seg) <= 3:
+        return PH_TEAM if len(seg) == 3 else {"count": 1, "next": None, "previous": None, "results": [PH_TEAM]}
+    if p.endswith("/query"):
+        return {"results": [["$pageview", 1]], "columns": ["event", "count"], "types": [], "hasMore": False}
+    item = {"id": 1, "uuid": PH_ORG["id"], "short_id": "abc123", "key": "example", "name": "Example",
+            "description": "", "created_at": PH_NOW, "updated_at": PH_NOW, "deleted": False, "active": True,
+            "tags": [], "filters": {"groups": []}, "tiles": []}
+    if method == "GET" and not (seg[-1].isdigit() or "mcpt-test" in seg[-1]):
+        return {"count": 1, "next": None, "previous": None, "results": [item]}
+    return item
+
+
 PROFILES: dict[str, Callable[[str, str, Any], Any]] = {
     "openapi": _openapi_ok,
     "tavily": _tavily_ok, "exa": _exa_ok, "supabase": _supabase_ok, "neon": _neon_ok, "firecrawl": _firecrawl_ok,
-    "perplexity": _perplexity_ok,
+    "perplexity": _perplexity_ok, "posthog": _posthog_ok,
     "generic": _generic_ok,
 }
 
@@ -717,21 +753,28 @@ class State:
         self.lock = threading.Lock()
         self.scenario = "ok"
         self.profile = "generic"
+        self.healthy: list[str] = []
         self.requests: list[dict] = []
         self.release = threading.Event()  # set: stalled handlers give up
         self.max_full = MAX_FULL_REQUESTS
 
-    def configure(self, scenario: str, profile: str) -> None:
+    def configure(self, scenario: str, profile: str, healthy: list[str] | None = None) -> None:
         if scenario not in SCENARIOS:
             raise KeyError(scenario)
         with self.lock:
             self.release.set()
             self.release = threading.Event()
-            self.scenario, self.profile = scenario, profile
+            self.scenario, self.profile, self.healthy = scenario, profile, list(healthy or [])
             self.requests = []
 
 
 STATE = State()
+
+
+def is_healthy(path: str, patterns: list[str]) -> bool:
+    """Paths (globs, query string aside) that no scenario breaks, e.g. the
+    endpoint a server asks who the caller is before it serves any request."""
+    return any(fnmatch.fnmatchcase(path.split("?")[0], p) for p in patterns)
 MAX_LOGGED_BODY = 256 * 1024
 
 
@@ -763,6 +806,7 @@ class DataHandler(BaseHTTPRequestHandler):
         host = self.headers.get("Host", "")
         with STATE.lock:
             scenario, profile, release = STATE.scenario, STATE.profile, STATE.release
+            healthy = STATE.healthy
             req = {"t": time.time(), "method": self.command, "path": self.path, "host": host,
                    "scheme": self.scheme, "headers": dict(self.headers.items()),
                    "body": body[:MAX_LOGGED_BODY].decode("utf-8", "replace"),
@@ -778,7 +822,7 @@ class DataHandler(BaseHTTPRequestHandler):
         stable = STABLE.get(profile)
         if host.split(":")[0] in (REDIRECT_TARGET, SSRF_TARGET):
             reply = Reply(200, ok)  # the redirect landed: answer normally
-        elif stable and stable(self.command, self.path):
+        elif (stable and stable(self.command, self.path)) or is_healthy(self.path, healthy):
             reply = Reply(200, ok)
         else:
             reply = SCENARIOS[scenario][2](ok, {**req, "body": body})
@@ -880,7 +924,7 @@ class ControlHandler(BaseHTTPRequestHandler):
             return
         try:
             cfg = json.loads(self.rfile.read(n) or b"{}")
-            STATE.configure(cfg.get("scenario", "ok"), cfg.get("profile", "generic"))
+            STATE.configure(cfg.get("scenario", "ok"), cfg.get("profile", "generic"), cfg.get("healthy"))
         except (ValueError, KeyError) as e:
             self._reply(400, {"error": f"bad config: {e}"})
             return

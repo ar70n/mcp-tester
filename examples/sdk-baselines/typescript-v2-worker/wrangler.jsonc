@@ -1,0 +1,6 @@
+{
+  "name": "mcpt-baseline-worker",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-06-17",
+  "compatibility_flags": ["nodejs_compat"]
+}
