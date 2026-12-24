@@ -1,0 +1,122 @@
+[← README](../README.md)
+
+# Fault injection at the API boundary
+
+> The version on GitHub is ahead of PyPI: `--openapi`, the audit and the triage are not in the PyPI release yet. To use it, run
+> `uvx --from git+https://github.com/ar70n/mcp-tester mcp-tester ...`
+
+Many MCP servers are thin wrappers around a SaaS API, and most of their code
+only runs when that API answers. `mcp-tester upstream` puts a fake,
+adversarial version of the API in front of the server, without touching the
+real one:
+
+```sh
+mcp-tester upstream --image my-server:latest --cmd "node build/index.js" \
+  --host api.vendor.com --secret-env VENDOR_API_KEY --profile generic
+```
+
+## How it works
+
+- The server runs in a container on an `--internal` Docker network, with no
+  route to the Internet.
+- `api.vendor.com` is a network alias of a second container running
+  `upstream/fakeapi.py`.
+- The server trusts a throwaway CA (`NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE`),
+  so its hard-coded HTTPS URL works unchanged. If the server has a base-URL
+  setting, `--base-url-env VAR=URL` is enough.
+
+## What it checks
+
+For each of 34 scenarios (malformed, huge or deeply nested bodies, odd status
+codes, echoed requests, redirects, stalls, a next-page pointer that never
+advances...) every tool is called once and checked for:
+
+- a crash or a hang;
+- a JSON-RPC error where the spec expects a tool error (`isError: true`);
+- stack traces in the output;
+- the API key (a random canary) coming back;
+- failures reported as success;
+- unbounded output;
+- the key sent to another host after a redirect;
+- `unbounded-pagination`: in the `pagination-loop` scenario, the API keeps
+  pointing at the same page and the server makes more than 50 requests to one
+  path.
+
+## Profiles and arguments
+
+| Option | Use |
+|---|---|
+| `--profile tavily\|exa\|supabase\|neon\|firecrawl\|perplexity\|posthog\|generic` | Plausible answers per endpoint, so the control scenario (`ok`) exercises the happy path. |
+| `--openapi SPEC` | No hand-written profile needed: builds the answers from the vendor's OpenAPI 3.x document (file or URL). |
+| `--tool-args FILE` | Real arguments for tools that need them (`{"tool": {"arg": value}}`). |
+| `--http-port PORT`, `--header 'Authorization: Bearer {secret}'` | For Streamable HTTP servers that take the key per request. `PORT` is exported to the server and `{secret}` becomes the canary. Each scenario gets a fresh container. |
+
+With `--openapi`, every operation's control answer is its documented example,
+or else a plain instance of its success response schema (`$ref`s,
+`allOf`/`oneOf`, formats and enums followed; recursive schemas cut at the
+cycle). Requests are matched to the best-fitting path template, whatever base
+path comes before it.
+
+```sh
+mcp-tester upstream --image my-sentry-mcp --cmd "sentry-mcp mcp" \
+  --openapi https://raw.githubusercontent.com/getsentry/sentry-api-schema/main/openapi-derefed.json \
+  --host sentry.io --host us.sentry.io --secret-env SENTRY_AUTH_TOKEN
+```
+
+## Audit: what the server sends
+
+Before the scenarios, an audit pass calls the tools one at a time against the
+control answers (so each request belongs to one tool) and checks what the
+server *sends*, rather than how it copes. `--no-audit` skips it.
+
+| Property | Reported when |
+|---|---|
+| `readonly-write` | A tool annotated `readOnlyHint: true` (every tool, with `--read-only`) sends PUT, PATCH, DELETE, or a POST to a documented operation that does not read (`--openapi`). |
+| `annotation-mismatch` | A tool annotated `destructiveHint: false` sends DELETE. |
+| `path-injection` | String arguments set to `mcptinj/../../mcptesc?mcptq=1#f` changed the request path or added a query parameter (the value went into the URL unencoded). |
+| `key-in-url` | The API key travels in the URL. |
+| `spec-mismatch` | With `--openapi`: a method the path does not have, a missing required query parameter or form field, a JSON body that fails the operation's schema, or a path/query value `undefined`, `null`, `NaN` or `[object Object]`. |
+| `unknown-endpoint` | *(informational)* No operation of the document matches. |
+| `direct-fetch` | *(informational)* URL arguments set to `https://ssrf-target.test/...` were fetched by the server itself. Fine for a fetch tool; an SSRF surface when the server is hosted. |
+| `key-to-arbitrary-host` | ...and the API key or an `Authorization`/`Cookie` header was sent along. |
+| `cross-session-credential` | HTTP mode with a per-request key: two clients with different keys call the tools at once, and one client's arguments reached the API with the other's key. |
+
+Tools that answered without calling the API are listed in the report and are
+not judged by the fault scenarios.
+
+## Code-execution tools (the "Code Mode" sandbox)
+
+Some servers expose a tool that runs caller-supplied code against the vendor
+SDK in a sandbox — an `execute` tool, a Python/JS interpreter, a shell. The audit recognises them (by a `code`/`script`/`source` argument, by a
+name like `execute`/`run_code`, or by a description that says it runs code) and
+sends probe code in a few dialects (an async `run(client)`, top-level JS/TS,
+Python) that tries to step outside the sandbox:
+
+| Property | Reported when the caller's code can... |
+|---|---|
+| `code-env-exposure` | read the server process environment, revealed by a bystander secret (`MCPT_ENV_CANARY`) the vendor SDK never uses: a shared HTTP deployment hands the operator's other credentials to any caller. |
+| `code-file-read` | read a file (`/etc/hostname`) the sandbox should not expose. |
+| `code-network-egress` | reach a host that is not the vendor API (a request lands on the fake API from a URL the probe chose). |
+
+These are the server's own secrets reaching any client, so they are security
+findings: report them privately, and to the SDK that generated the server.
+`--no-audit` skips this round with the rest of the audit.
+
+## Triage: what is worth a maintainer's time
+
+A fault scenario proves a server *can* misbehave, not that it ever will:
+"hangs when the API sends one byte every two seconds" and "reports success
+when the API answers 500" are both violations, but only the second happens
+every week. The report opens with a triage table that scores each violation
+`likelihood of the trigger (1–3) × impact (1–3)`, and says whether the tool
+**reads or writes** (inferred from the requests it actually sent):
+
+- **6–9 `report`** — happens with an ordinary API and matters;
+- **3–4 `check`** — reproduce it against realistic conditions, or find out how
+  the vendor's API really behaves, first;
+- **1–2 `theoretical`** — robustness against answers a real API does not give.
+
+Reads and writes are kept apart because the fix differs: a read that hangs can
+be timed out and retried; a write that is cut off has an unknown outcome, so a
+plain timeout invites a retry that repeats it (two emails, two charges). Every
+violation stays in the report — the score is a reading order, not a verdict.
