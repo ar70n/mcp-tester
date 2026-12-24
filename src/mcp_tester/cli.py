@@ -3,11 +3,13 @@
     mcp-tester run --stdio "<command>" [options]
     mcp-tester run --http http://127.0.0.1:3000/mcp [options]
     mcp-tester run --http-cmd "<command that starts an HTTP server>" [--port N] [options]
+    mcp-tester run --worker <directory of a Cloudflare Worker> [options]
     mcp-tester run --stdio|--http-cmd "<intermediary command with {spy} or {spy_url}>" [--spy-era E] [options]
     mcp-tester replay <repro.json> [--stdio "<command>" | --http URL | --http-cmd CMD]
     mcp-tester list-checks [--markdown]
     mcp-tester baseline <report.json> --name N --sdk PACKAGE --sdk-version V [--out FILE]
     mcp-tester upstream --image IMG --cmd "<command>" --profile P --host api.vendor.com [options]
+    mcp-tester upstream --worker DIR --profile P --host api.vendor.com [options]
 """
 
 from __future__ import annotations
@@ -33,6 +35,60 @@ def _slow(s: str) -> tuple[str, dict]:
         return name, json.loads(args) if args else {}
     except json.JSONDecodeError as e:
         raise argparse.ArgumentTypeError(f"--slow-tool arguments must be JSON: {e}")
+
+
+def _worker_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--worker", metavar="DIR",
+                   help="Cloudflare Worker: directory with its wrangler.jsonc and installed node_modules. The tester "
+                        "runs the project's own 'wrangler dev --local' in Docker, without Internet access, with "
+                        "--env as its variables and secrets (.dev.vars and .env are not read) and without writing "
+                        "to the project")
+    p.add_argument("--worker-config", action="append", default=[], metavar="FILE",
+                   help="wrangler configuration, relative to DIR (repeatable: with several, the first is the Worker "
+                        "under test and the others are reached through its service bindings)")
+    p.add_argument("--worker-env", metavar="NAME", help="environment of the wrangler configuration (wrangler --env)")
+    p.add_argument("--worker-arg", action="append", default=[], metavar="ARG",
+                   help="extra argument for 'wrangler dev' (repeatable), e.g. --worker-arg=src/other-entry.ts")
+    p.add_argument("--worker-with", action="append", default=[], metavar="CMD",
+                   help="command to start first in the same container (repeatable), e.g. the backend the Worker "
+                        "forwards to; it gets the --env variables, and DIR is its working directory")
+
+
+def _fake_api_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--fake-api", action="append", default=[], metavar="HOST",
+                   help="with --worker: a fake API answers for this vendor host (repeatable), always normally. For "
+                        "servers that check the caller's key with the vendor before they answer anything; fault "
+                        "injection is the 'upstream' command")
+    p.add_argument("--fake-api-profile", default="generic", metavar="NAME",
+                   help="answers of the --fake-api hosts (same profiles as 'upstream --profile')")
+    p.add_argument("--fake-api-openapi", metavar="SPEC",
+                   help="build the answers of the --fake-api hosts from this OpenAPI document instead")
+
+
+def _start_fake_api(a):
+    """The API behind ``run --worker``, in its control scenario."""
+    import tempfile
+
+    from .upstream.runner import FakeApiContainer
+    routes = None
+    if a.fake_api_openapi:
+        from .upstream.openapi import load_spec
+        from .upstream.openapi import routes as spec_routes
+        routes = spec_routes(load_spec(a.fake_api_openapi))
+    work = tempfile.TemporaryDirectory(prefix="mcpt-upstream-")
+    api = FakeApiContainer(a.fake_api, Path(work.name))
+    a.fake_api_dir = work  # its certificates are mounted: keep them until the end of the run
+    api.start()
+    if routes is not None:
+        api.control("POST", "/openapi", {"routes": routes})
+    api.configure("ok", "openapi" if routes is not None else a.fake_api_profile)
+    return api
+
+
+def _worker_project(a):
+    from .transport.workers import WorkerOptions, WorkerProject
+    return WorkerProject(WorkerOptions(a.worker, configs=a.worker_config, environment=a.worker_env,
+                                       args=a.worker_arg, background=a.worker_with))
 
 
 def _target_args(p: argparse.ArgumentParser, required: bool = True) -> None:
@@ -61,8 +117,10 @@ def _target_args(p: argparse.ArgumentParser, required: bool = True) -> None:
                         "internal network without Internet access for HTTP, memory/CPU limits, read-only root")
     p.add_argument("--docker-arg", action="append", default=[], metavar="ARG",
                    help="extra argument for 'docker run' (repeatable), e.g. --docker-arg=--tmpfs=/data")
-    p.add_argument("--docker-memory", default="1g", metavar="SIZE",
-                   help="container memory (and swap) cap in --docker mode (default 1g)")
+    p.add_argument("--docker-memory", metavar="SIZE",
+                   help="container memory (and swap) cap in --docker mode (default 1g; 3g with --worker)")
+    _worker_args(p)
+    _fake_api_args(p)
     p.add_argument("--cwd", help="working directory for the server")
     p.add_argument("--env", action="append", type=_kv, default=[], metavar="KEY=VALUE",
                    help="environment variable for the server (repeatable)")
@@ -110,11 +168,15 @@ def _build_target(a):
     from .transport.http import HttpConfig
     from .transport.stdio import StdioConfig
 
-    given = [x for x in ("stdio", "http_cmd") if getattr(a, x, None)]
+    given = [x for x in ("stdio", "http_cmd", "worker") if getattr(a, x, None)]
     if len(given) > 1:
-        raise SystemExit("use only one of --stdio / --http-cmd")
+        raise SystemExit("use only one of --stdio / --http-cmd / --worker")
     if not given and not getattr(a, "http", None):
-        raise SystemExit("one of --stdio CMD, --http URL or --http-cmd CMD is required")
+        raise SystemExit("one of --stdio CMD, --http URL, --http-cmd CMD or --worker DIR is required")
+    if a.fake_api and not a.worker:
+        raise SystemExit("--fake-api needs --worker")
+    if not a.fake_api and (a.fake_api_openapi or a.fake_api_profile != "generic"):
+        raise SystemExit("--fake-api-profile and --fake-api-openapi need --fake-api HOST")
     memory_max = None if str(a.memory_max).lower() == "none" else a.memory_max
     command = a.stdio or a.http_cmd
     cfg = None
@@ -129,7 +191,7 @@ def _build_target(a):
                           inherit_env=a.inherit_env, display=display)
     if getattr(a, "docker", None) and cfg is not None:
         from .transport.docker import DockerOptions, dockerize
-        opts = DockerOptions(image=a.docker, network="none" if a.stdio else "internal", memory=a.docker_memory,
+        opts = DockerOptions(image=a.docker, network="none" if a.stdio else "internal", memory=a.docker_memory or "1g",
                              extra=list(a.docker_arg))
         cfg = dockerize(cfg, opts, http=not a.stdio)
     from .report.writers import SECRET_NAME, register_secret
@@ -149,6 +211,16 @@ def _build_target(a):
             token = value.strip().split(" ", 1)[-1]  # 'Bearer xyz' -> 'xyz'
             secrets.append((f"header {name.strip()}", token))
             register_secret(f"header {name.strip()}", token)
+    if a.worker:
+        from .transport.docker import DockerOptions
+        from .transport.workers import DEFAULT_CPUS, DEFAULT_IMAGE, DEFAULT_MEMORY, worker_http
+        opts = DockerOptions(image=a.docker or DEFAULT_IMAGE, memory=a.docker_memory or DEFAULT_MEMORY,
+                             cpus=DEFAULT_CPUS, extra=list(a.docker_arg))
+        project = _worker_project(a)
+        api = _start_fake_api(a) if a.fake_api else None
+        http = worker_http(project, dict(a.env), opts, a.port, a.path, extra, ca=api.ca if api else None)
+        http.origin, http.ready_timeout = a.origin, max(a.ready_timeout, http.ready_timeout)
+        return Target(None, timeout=a.timeout, startup_timeout=a.startup_timeout, http=http, secrets=secrets)
     http = HttpConfig(url=url, server=cfg, port=a.port, ready_timeout=a.ready_timeout, origin=a.origin,
                       extra_headers=extra)
     if getattr(a, "docker", None) and cfg is not None:
@@ -175,7 +247,7 @@ def cmd_run(a) -> int:
             print("[mcp-tester] spy server behind the target: running the intermediary checks "
                   "(cancel.through-intermediary*); use --checks to choose others", file=sys.stderr)
     config = RunConfig(exclude_tools=a.exclude_tool, slow_tool=a.slow_tool, large_message_mb=a.large_message_mb,
-                       public_server=a.public_server, spy=a.spy)
+                       public_server=a.public_server or bool(a.worker), spy=a.spy)
     try:
         report = run(target, config, era=a.era, checks=a.checks, skip=a.skip, fuzz=not a.no_fuzz,
                      fuzz_examples=a.fuzz_examples, fuzz_seed=a.seed, fuzz_targets=a.fuzz_target, quiet=a.quiet)
@@ -183,7 +255,7 @@ def cmd_run(a) -> int:
         stop_all_servers()
         if a.spy is not None:
             a.spy.stop()
-        if a.docker:
+        if a.docker or a.worker:
             from .transport.docker import cleanup_run
             cleanup_run()
     report.options["docker"] = a.docker
@@ -207,7 +279,7 @@ def cmd_replay(a) -> int:
     path = Path(a.file)
     data = json.loads(path.read_text("utf-8"))
     repro = reproducer_from_dict(data)
-    if not (a.stdio or a.http or a.http_cmd):
+    if not (a.stdio or a.http or a.http_cmd or a.worker):
         if repro.transport == "http":
             if repro.command:
                 a.http_cmd = repro.command
@@ -235,7 +307,7 @@ def cmd_replay(a) -> int:
         stop_all_servers()
         if a.spy is not None:
             a.spy.stop()
-        if a.docker:
+        if a.docker or a.worker:
             from .transport.docker import cleanup_run
             cleanup_run()
     for r in out["received"]:
@@ -317,6 +389,17 @@ def cmd_upstream(a) -> int:
     from .transport.docker import cleanup_run
     from .upstream.runner import UpstreamConfig, run_all
 
+    worker = None
+    if a.worker:
+        from .transport.workers import DEFAULT_IMAGE, DEFAULT_MEMORY
+        if a.cmd:
+            raise SystemExit("use only one of --cmd / --worker")
+        worker = _worker_project(a)
+        a.image, a.cmd = a.image or DEFAULT_IMAGE, ""
+        a.docker_memory = a.docker_memory or DEFAULT_MEMORY
+        a.http_port = a.http_port or worker.port
+    elif not (a.image and a.cmd):
+        raise SystemExit("--image IMG and --cmd CMD, or --worker DIR, are required")
     env = dict(a.env)
     secret = None
     if a.secret_env:
@@ -342,10 +425,10 @@ def cmd_upstream(a) -> int:
     cfg = UpstreamConfig(image=a.image, command=shlex.split(a.cmd), profile=profile, env=env, secret=secret,
                          hosts=list(a.host), base_url_env=dict(a.base_url_env), scenarios=a.scenario or None,
                          tools=a.tool or None, exclude_tools=list(a.exclude_tool), tool_args=tool_args,
-                         hang_timeout=a.hang_timeout, memory=a.docker_memory, extra_docker=list(a.docker_arg),
+                         hang_timeout=a.hang_timeout, memory=a.docker_memory or "1g", worker=worker, extra_docker=list(a.docker_arg),
                          http_port=a.http_port, http_path=a.path, headers=headers,
                          openapi_routes=openapi_routes, openapi_source=a.openapi,
-                         audit=not a.no_audit, openapi_ops=openapi_ops, read_only=a.read_only)
+                         healthy=list(a.healthy_path), audit=not a.no_audit, openapi_ops=openapi_ops, read_only=a.read_only)
     try:
         results = run_all(cfg, Path(a.out))
     finally:
@@ -412,10 +495,12 @@ def main(argv: list[str] | None = None) -> int:
 
     up = sub.add_parser("upstream", help="fault injection at the API boundary: a fake vendor API answers the "
                         "server's outbound calls with malformed, huge, failing or stalled responses")
-    up.add_argument("--image", required=True, help="Docker image of the server under test")
-    up.add_argument("--cmd", required=True, help="stdio command inside the image")
+    up.add_argument("--image", help="Docker image of the server under test (with --worker: the Node image it runs "
+                    "in, default node:22-slim)")
+    up.add_argument("--cmd", help="stdio command inside the image (with --http-port: the command that listens)")
+    _worker_args(up)
     up.add_argument("--profile", default="generic", help="fake API profile for plausible answers "
-                    "(tavily, exa, supabase, neon, firecrawl, perplexity, openapi, generic)")
+                    "(tavily, exa, supabase, neon, firecrawl, perplexity, posthog, openapi, generic)")
     up.add_argument("--openapi", metavar="SPEC", help="OpenAPI 3.x document (file or URL) of the vendor API: "
                     "the control answer of each operation is generated from it (profile openapi)")
     up.add_argument("--host", action="append", default=[], metavar="NAME",
@@ -429,12 +514,16 @@ def main(argv: list[str] | None = None) -> int:
                     "like a real key")
     up.add_argument("--env", action="append", type=_kv, default=[], metavar="KEY=VALUE")
     up.add_argument("--scenario", action="append", metavar="NAME", help="only these scenarios (repeatable)")
+    up.add_argument("--healthy-path", action="append", default=[], metavar="GLOB",
+                    help="API path that keeps its normal answer in every scenario (repeatable), e.g. "
+                         "'/client/v4/user' for a server that checks the caller's key before each request: otherwise "
+                         "the fault stops at that check and never reaches the tools")
     up.add_argument("--tool", action="append", metavar="NAME", help="only these tools (repeatable)")
     up.add_argument("--exclude-tool", action="append", default=[], metavar="NAME")
     up.add_argument("--tool-args", metavar="FILE", help='JSON {"tool": {"arg": value}} overriding minimal args')
     up.add_argument("--hang-timeout", type=float, default=90.0, help="seconds before a call counts as hung "
                     "(default 90)")
-    up.add_argument("--docker-memory", default="1g")
+    up.add_argument("--docker-memory", help="default 1g; 3g with --worker")
     up.add_argument("--docker-arg", action="append", default=[])
     up.add_argument("--http-port", type=int, metavar="PORT",
                     help="Streamable HTTP mode: the server listens on PORT inside its container (PORT/HOST exported)")

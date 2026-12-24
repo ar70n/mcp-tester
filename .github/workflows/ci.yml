@@ -26,6 +26,7 @@ jobs:
           - units-and-stdio
           - http-and-resume
           - intermediaries-and-upstream
+          - workers-and-reports
         include:
           - group: units-and-stdio
             files: tests/test_units.py tests/test_clean_mock.py tests/test_bug_detection.py tests/test_fuzz.py
@@ -33,6 +34,8 @@ jobs:
             files: tests/test_http.py tests/test_resume.py
           - group: intermediaries-and-upstream
             files: tests/test_intermediary.py tests/test_upstream.py
+          - group: workers-and-reports
+            files: tests/test_workers.py tests/test_audit.py tests/test_code_exec.py tests/test_origin.py tests/test_triage.py
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6

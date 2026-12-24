@@ -1,0 +1,265 @@
+"""Cloudflare Workers: `wrangler dev` in a container as an HTTP target."""
+
+from __future__ import annotations
+
+import http.client
+import http.server
+import json
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+from mcp_tester import cli
+from mcp_tester.transport import workers as w
+from mcp_tester.transport.docker import DockerOptions
+from mcp_tester.transport.http import HttpConfig, HttpServerProcess
+from mcp_tester.transport.stdio import StdioConfig
+from mcp_tester.upstream import fakeapi
+
+EXAMPLE = Path(__file__).parent.parent / "examples" / "sdk-baselines" / "typescript-v2-worker"
+
+
+@pytest.fixture
+def project(tmp_path):
+    """A monorepo with one Worker in apps/mcp; wrangler hoisted to the root."""
+    app = tmp_path / "repo" / "apps" / "mcp"
+    app.mkdir(parents=True)
+    root = tmp_path / "repo"
+    (root / "pnpm-lock.yaml").write_text("")
+    (root / w.WRANGLER_JS).parent.mkdir(parents=True)
+    (root / w.WRANGLER_JS).write_text("")
+    (app / "wrangler.jsonc").write_text('{"name": "mcp", "dev": {"port": 2529,},}')
+    return app
+
+
+@pytest.fixture
+def docker_calls(monkeypatch):
+    calls = []
+
+    def fake(args, timeout=60.0):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "true\n" if args[:2] == ["network", "inspect"] else "", "")
+
+    monkeypatch.setattr(w, "docker", fake)
+    monkeypatch.setattr("mcp_tester.transport.docker.docker", fake)
+    monkeypatch.setattr("mcp_tester.transport.docker._prefix", ["docker"])
+    return calls
+
+
+# ------------------------------------------------------------ the project
+def test_config_with_comments_and_trailing_commas(tmp_path):
+    p = tmp_path / "wrangler.jsonc"
+    p.write_text('{\n // a comment\n "vars": {"URL": "https://x.test/a", /* , */ "Q": "a \\" // b, }",},\n "l": [1, 2, ],\n}')
+    assert w.load_config(p) == {"vars": {"URL": "https://x.test/a", "Q": 'a " // b, }'}, "l": [1, 2]}
+    t = tmp_path / "wrangler.toml"
+    t.write_text("name = 'x'\n[dev]\nport = 99\n")
+    assert w.load_config(t)["dev"]["port"] == 99
+    p.write_text("{nope")
+    with pytest.raises(SystemExit, match="cannot be parsed"):
+        w.load_config(p)
+
+
+def test_finds_the_workspace_wrangler_and_port(project):
+    p = w.WorkerProject(w.WorkerOptions(str(project)))
+    assert p.root == project.parent.parent
+    assert p.wrangler == p.root / w.WRANGLER_JS
+    assert p.port == 2529
+    (project / "wrangler.jsonc").write_text("{}")
+    assert w.WorkerProject(w.WorkerOptions(str(project))).port == w.DEFAULT_PORT
+
+
+def test_a_project_that_cannot_run_says_what_to_do(project, tmp_path):
+    with pytest.raises(SystemExit, match="not a directory"):
+        w.WorkerProject(w.WorkerOptions(str(tmp_path / "nowhere")))
+    with pytest.raises(SystemExit, match="--worker-config"):
+        w.WorkerProject(w.WorkerOptions(str(project.parent)))
+    with pytest.raises(SystemExit, match="other.jsonc"):
+        w.WorkerProject(w.WorkerOptions(str(project), configs=["other.jsonc"]))
+    shutil.rmtree(project.parent.parent / "node_modules")
+    with pytest.raises(SystemExit, match="install the project's dependencies"):
+        w.WorkerProject(w.WorkerOptions(str(project)))
+
+
+def test_env_file_quotes_every_value():
+    assert w.dotenv({"A": "x # y", "B": "it's", "C": "'`"}) == "A='x # y'\nB=`it's`\nC=\"'`\"\n"
+    with pytest.raises(SystemExit, match="--env D"):
+        w.dotenv({"D": "'`\""})
+
+
+def test_ca_bundle_when_python_only_knows_a_directory(monkeypatch, tmp_path):
+    bundle = tmp_path / "bundle.crt"
+    bundle.write_text("-----BEGIN CERTIFICATE-----\nx\n")
+    paths = w.ssl.get_default_verify_paths()
+    monkeypatch.setattr(w.ssl, "get_default_verify_paths", lambda: paths._replace(cafile=None))
+    monkeypatch.setattr(w, "CA_FILES", (str(tmp_path / "missing"), str(bundle)))
+    assert w.system_ca_pem() == bundle.read_text()
+    monkeypatch.setattr(w, "CA_FILES", ())
+    with pytest.raises(SystemExit, match="no system CA"):
+        w.system_ca_pem()
+
+
+# ---------------------------------------------------------- the container
+def test_container_is_isolated_and_keeps_secrets_off_the_command_line(project, docker_calls):
+    p = w.WorkerProject(w.WorkerOptions(str(project), configs=["wrangler.jsonc"], environment="staging",
+                                        args=["src/entry.ts"]))
+    http = w.worker_http(p, {"API_KEY": "s3cret-value"}, DockerOptions(image="img", memory="3g"), None, "/mcp", {})
+    argv = http.server.argv()
+    assert "s3cret-value" not in " ".join(argv) + http.describe()
+    assert (p.scratch / "0-files" / "vars.env").read_text() == "API_KEY='s3cret-value'\n"
+    assert argv[argv.index("--network") + 1].startswith("mcpt-internal-")
+    stat = p.root.stat()
+    assert argv[argv.index("--user") + 1] == f"{stat.st_uid}:{stat.st_gid}"
+    assert argv[argv.index("-w") + 1] == str(project)
+    assert any(a.endswith(f":{w.SYSTEM_CA}:ro") for a in argv)
+    # the project itself is only the overlay's lower layer
+    volume = next(c for c in docker_calls if c[:2] == ["volume", "create"])
+    assert f"lowerdir={p.root}," in volume[-2]
+    assert not any(a.startswith(f"{p.root}:") for a in argv)
+
+    script = (p.scratch / "0-files" / "start.sh").read_text()
+    dev = script.splitlines()[-1]
+    assert "dev -c wrangler.jsonc --env staging --local --ip 0.0.0.0 --port 2529" in dev
+    assert f"--env-file {w.FILES_IN_CONTAINER}/vars.env" in dev  # so .dev.vars and .env are not read
+    assert dev.endswith(" src/entry.ts")
+    assert "s3cret-value" not in script
+    assert http.port == 2529 and http.ready_http and not http.ready_below_500
+    assert http.extra_headers == {"Host": "localhost:2529"}
+
+    p.cleanup()
+    assert not p.scratch.exists()
+    assert ["volume", "rm", "-f", volume[-1]] in docker_calls
+
+
+def test_background_commands_get_the_variables_and_wrangler_does_not(project, docker_calls):
+    p = w.WorkerProject(w.WorkerOptions(str(project), background=["node backend.js"]))
+    http = w.worker_http(p, {"CLOUDFLARE_API_TOKEN": "a b"}, DockerOptions(image="img"), None, "/mcp", {})
+    lines = (p.scratch / "0-files" / "start.sh").read_text().splitlines()
+    assert lines[1] == "env 'CLOUDFLARE_API_TOKEN=a b' sh -c 'node backend.js' &"
+    assert "CLOUDFLARE_API_TOKEN" not in lines[2]
+    assert http.ready_below_500
+    p.cleanup()
+
+
+def test_host_header_given_by_the_user_wins():
+    assert w.localhost_headers({"X": "1"}, 5) == {"Host": "localhost:5", "X": "1"}
+    assert w.localhost_headers({"host": "mcp.example.com"}, 5) == {"host": "mcp.example.com"}
+
+
+def test_fake_api_needs_a_worker_and_a_host(project):
+    for argv in (["run", "--stdio", "x", "--fake-api", "api.test"],
+                 ["run", "--worker", str(project), "--fake-api-profile", "exa"]):
+        with pytest.raises(SystemExit, match="--fake-api"):
+            cli.main(argv)
+
+
+def test_cli_rejects_two_targets(project):
+    for argv in (["run", "--worker", str(project), "--stdio", "x"],
+                 ["upstream", "--worker", str(project), "--cmd", "x"], ["upstream", "--image", "img"]):
+        with pytest.raises(SystemExit) as e:
+            cli.main(argv)
+        assert "--worker" in str(e.value)
+
+
+# ---------------------------------------------- readiness, crash, healthy
+SLOW_START = """
+import http.server, sys
+n = 0
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        global n
+        n += 1
+        self.send_response(500 if n < 4 else 405); self.send_header("Content-Length", "0"); self.end_headers()
+    def log_message(self, *a): print("request", n, "RUNTIME CRASHED" if n == int(sys.argv[2]) else "", flush=True)
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+"""
+
+
+def _slow_server(tmp_path, crash_at=0, **kw):
+    script = tmp_path / "slow.py"
+    script.write_text(SLOW_START)
+    return HttpServerProcess(HttpConfig(
+        url="http://127.0.0.1:{port}/mcp", ready_http=True, ready_timeout=20.0,
+        server=StdioConfig(command=[sys.executable, str(script), "{port}", str(crash_at)], memory_max=None), **kw))
+
+
+def test_ready_waits_for_a_backend_behind_the_worker(tmp_path):
+    srv = _slow_server(tmp_path, ready_below_500=True)
+    try:
+        srv.start()
+        assert srv.start_error is None
+        assert srv._answers_http("127.0.0.1", srv.port, 5.0)  # past the three 500s
+    finally:
+        srv.stop()
+
+
+def test_a_runtime_restarted_by_its_supervisor_is_a_crash(tmp_path):
+    srv = _slow_server(tmp_path, crash_at=2, crash_marker="RUNTIME CRASHED")
+    try:
+        srv.start()
+        assert srv.alive()
+        srv._answers_http("127.0.0.1", srv.port, 5.0)
+        for _ in range(100):
+            if srv.crashed:
+                break
+            threading.Event().wait(0.05)
+        assert not srv.alive() and srv.proc.poll() is None
+        assert "RUNTIME CRASHED" in srv.status().describe()
+        srv.config.server.command[-1] = "0"
+        srv.ensure()  # like any dead server, it is started again
+        assert srv.alive() and srv.starts == 2
+    finally:
+        srv.stop()
+
+
+def test_healthy_paths_keep_their_answer_in_a_fault_scenario():
+    state = fakeapi.STATE
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), fakeapi.DataHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        state.configure("503-json", "posthog", ["/api/users/*"])
+
+        def status(path):
+            c = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            c.request("GET", path)
+            r = c.getresponse()
+            return r.status, json.loads(r.read())
+
+        code, me = status("/api/users/@me/?x=1")
+        assert code == 200 and me["team"]["id"] == 1
+        assert status("/api/projects/1/feature_flags/")[0] == 503
+    finally:
+        server.shutdown()
+        state.configure("ok", "generic")
+
+
+# ------------------------------------------------------------ end to end
+def _docker_works() -> bool:
+    try:
+        r = subprocess.run(["docker", "version", "--format", "{{.Server.Os}}"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.stdout.strip() == "linux" and sys.platform == "linux"
+
+
+@pytest.mark.skipif(not (shutil.which("npm") and _docker_works()), reason="needs npm and Docker on Linux")
+def test_a_minimal_worker_shows_only_its_sdk(tmp_path):
+    """wrangler dev must not add findings of its own: the baseline server gives,
+    as a Worker, what it gives in Node (a foreign Origin aside, which is advisory
+    for a public deployment)."""
+    app = tmp_path / "worker"
+    shutil.copytree(EXAMPLE, app)
+    r = subprocess.run(["npm", "install", "--no-audit", "--no-fund"], cwd=app, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stderr
+    before = sorted(p.name for p in app.iterdir())
+    out = tmp_path / "report"
+    cli.main(["run", "--worker", str(app), "--sdk", "typescript-v2", "--no-fuzz", "--fail-on", "never", "-q", "--checks",
+              "jsonrpc.*", "http.*", "tools.*", "--out", str(out)])
+    data = json.loads((out / "report.json").read_text())
+    assert data["summary"]["checks"]["pass"] > 20
+    own = {(g["check_id"], g["severity"]) for g in data["root_causes"] if g["origin"] != "sdk"}
+    assert own <= {("http.origin", "suspicious")}
+    assert sorted(p.name for p in app.iterdir()) == before  # nothing written to the project
