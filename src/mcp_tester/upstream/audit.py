@@ -51,6 +51,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .openapi import METHODS, _resolve
+from .reach import envelope
 
 INJECT = "mcptinj/../../mcptesc?mcptq=1#f"
 SSRF_HOST = "ssrf-target.test"
@@ -279,6 +280,10 @@ def safety_problems(req: dict, tool: dict, read_only: bool, ops: list[Operation]
 def injected_args(schema: dict, args: dict, value: str = INJECT) -> dict | None:
     """``args`` with every free-text string argument (and optional id-like
     ones) set to ``value``; None when the tool takes no such argument."""
+    wrap = envelope(schema)
+    if wrap is not None:
+        inner = injected_args(schema["properties"][wrap], args.get(wrap) or {}, value)
+        return None if inner is None else {**args, wrap: inner}
     props = schema.get("properties") or {}
     out = copy.deepcopy(args)
     changed = False
@@ -300,6 +305,10 @@ def injected_args(schema: dict, args: dict, value: str = INJECT) -> dict | None:
 def ssrf_args(schema: dict, args: dict) -> dict | None:
     """``args`` with every URL-like string (or string array) argument set to
     :data:`SSRF_URL`; None when the tool takes none."""
+    wrap = envelope(schema)
+    if wrap is not None:
+        inner = ssrf_args(schema["properties"][wrap], args.get(wrap) or {})
+        return None if inner is None else {**args, wrap: inner}
     props = schema.get("properties") or {}
     out = copy.deepcopy(args)
     changed = False

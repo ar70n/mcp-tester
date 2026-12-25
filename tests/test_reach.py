@@ -1,0 +1,103 @@
+"""Arguments that get a tool past its own validation, up to the API."""
+
+from __future__ import annotations
+
+import pytest
+
+from mcp_tester.upstream.audit import INJECT, SSRF_URL, injected_args, ssrf_args
+from mcp_tester.upstream.reach import Reach, candidates, described_value, envelope, find_arguments, markdown
+from mcp_tester.upstream.runner import minimal_args
+
+SLUG = {"type": "string", "description": 'The project slug from the list tool (e.g., "gh/organization/project").'}
+URL = {"type": "string", "description": "Any of these formats:\n- By name: https://app.vendor.test/:org/:project\n"
+                                        "- Project URL: https://app.vendor.test/gh/organization/project?branch=b\n"}
+EITHER = {"type": "object", "properties": {"projectSlug": SLUG, "projectURL": URL, "branch": {"type": "string"}}}
+WRAPPED = {"type": "object", "properties": {"params": EITHER}}
+
+
+@pytest.mark.parametrize("name,schema,value", [
+    ("projectSlug", SLUG, "gh/organization/project"),
+    ("projectURL", URL, "https://app.vendor.test/gh/organization/project?branch=b"),
+    ("workflowId", {"description": "An UUID. An example workflowId is a12145c5-90f8-4cc9-98f2-36cb85db9e4b"},
+     "a12145c5-90f8-4cc9-98f2-36cb85db9e4b"),
+    ("startDate", {"description": 'YYYY-MM-DD or natural language. For example: "yesterday"'}, "2026-01-01"),
+    ("projectID", {"format": "uuid"}, "123e4567-e89b-12d3-a456-426614174000"),
+    ("region", {"examples": ["us-east-1"], "description": "x"}, "us-east-1"),
+    ("outputDir", {"description": 'Must be inside the home. System paths (e.g. "/etc", "~/.ssh") are rejected.'}, "/tmp"),
+    ("root", {"description": 'For example: "/home/user/x". Hidden ones are rejected.'}, "/home/user/x"),
+    ("note", {"description": "A note, like the user's own words, isn't 'special'"}, None),
+    ("query", {"description": "What to search"}, None),
+])
+def test_values_come_from_descriptions(name, schema, value):
+    assert described_value(name, schema) == value
+
+
+def test_candidates_fill_optional_arguments_inside_an_envelope():
+    assert envelope(WRAPPED) == "params" and envelope(EITHER) is None
+    assert minimal_args(WRAPPED) == {}
+    got = list(candidates(WRAPPED, minimal_args))
+    assert got[0] == {"params": {}}
+    assert got[1]["params"]["projectSlug"] == "gh/organization/project" and set(got[1]["params"]) == set(EITHER["properties"])
+    assert {"params": {"projectURL": "https://app.vendor.test/gh/organization/project?branch=b"}} in got  # alone
+
+
+def test_the_audit_reaches_into_the_envelope():
+    args = {"params": {"projectSlug": "gh/a/b", "projectURL": "https://app.vendor.test/x"}}
+    assert injected_args(WRAPPED, args)["params"]["projectSlug"] == INJECT
+    assert ssrf_args(WRAPPED, args)["params"]["projectURL"] == SSRF_URL
+
+
+class _Msg:
+    def __init__(self, text):
+        self.kind, self.result, self.error = "response", {"isError": True, "content": [{"type": "text", "text": text}]}, None
+
+
+class _Fake:
+    """Client, connection and API in one: the tool calls the API when ``accepts`` its arguments."""
+
+    def __init__(self, accepts, path="/v1/x"):
+        self.accepts, self.path, self.log, self.calls, self.client = accepts, path, [], [], self
+
+    def build(self, method, params):
+        return {"id": 1, **params}
+
+    def send(self, msg):
+        self.calls.append(msg["arguments"])
+        if self.accepts(msg["arguments"]):
+            self.log.append({"path": self.path})
+
+    def wait_response(self, mid, timeout):
+        return _Msg("Provide projectSlug or projectURL")
+
+    def requests(self):
+        return list(self.log)
+
+
+def _find(fake, tool_args=None, healthy=()):
+    tool = {"name": "t", "inputSchema": WRAPPED}
+    return find_arguments(fake, fake, [tool], tool_args or {}, 1, minimal_args, list(healthy), settle=0,
+                          log=lambda *_: None)[0]
+
+
+def test_the_first_arguments_that_reach_the_api_are_kept():
+    r = _find(_Fake(lambda a: "/" in a.get("params", {}).get("projectSlug", "")))
+    assert r.reached and r.args["params"]["projectSlug"] == "gh/organization/project" and not r.untested
+    fake = _Fake(lambda a: True)
+    assert _find(fake).args == {} and fake.calls == [{}]  # minimal arguments are enough: nothing else is tried
+
+
+def test_a_tool_out_of_reach_is_reported():
+    r = _find(_Fake(lambda a: False))
+    assert r.untested and r.tried > 3
+    text = "\n".join(markdown([r, Reach("ok", True, {}, 1, "result")]))
+    assert "1 of 2 tools never called the API" in text and "Provide projectSlug" in text and "--tool-args" in text
+    # a tool that works without the API is not a gap; one that cannot connect needs a --host
+    local = Reach("local", False, {}, 4, "result")
+    assert not local.untested and "Not tested" not in "\n".join(markdown([local]))
+    assert "--host" in Reach("x", False, {}, 1, "tool-error", "fetch failed").note()
+
+
+def test_what_the_user_gives_is_not_replaced_and_the_key_check_is_not_reaching():
+    fake = _Fake(lambda a: False)
+    assert _find(fake, {"t": {"params": {"projectSlug": "mine"}}}).untested and len(fake.calls) == 1
+    assert _find(_Fake(lambda a: True, "/me"), healthy=["/me"]).untested
