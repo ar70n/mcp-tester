@@ -636,6 +636,9 @@ def run_all(cfg: UpstreamConfig, out: Path, log=print) -> list[ScenarioResult]:
                                   [("runtime-crash" if RUNTIME_FATAL in r.crash else "crash",
                                     f"{r.crash}; arguments: {json.dumps(r.crash_args)[:300]}")])
                        for r in cfg.reach if r.crash]
+        audit_calls += [AuditCall(r.tool, "connect", r.args, r.outcome, [],
+                                  [("silent-failure", f"a failed connection reported as success: {r.answer[:200]!r}")])
+                        for r in cfg.reach if r.silent]
         if cfg.audit:
             audit_calls += run_audit_pass(cfg, api, log=log)
         from .audit import offline_tools

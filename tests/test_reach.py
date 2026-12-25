@@ -113,6 +113,15 @@ def test_a_tool_out_of_reach_is_reported():
     assert "--host" in Reach("x", False, {}, 1, "tool-error", "fetch failed").note()
 
 
+def test_a_failed_connection_reported_as_success_is_not_a_tool_that_needs_no_api():
+    r = Reach("install", False, {}, 6, "result", "Failed to install the extension. Error: fetch failed")
+    assert r.silent and r.untested and "--host" in "\n".join(markdown([r]))
+    assert not Reach("install", True, {}, 1, "result", "Error: fetch failed").silent  # the scenarios judge it
+    assert not Reach("install", False, {}, 1, "tool-error", "fetch failed").silent
+    docs = Reach("docs", False, {}, 1, "result", "ECONNREFUSED means that nobody listens. " * 20)
+    assert not docs.silent and not docs.untested
+
+
 def test_what_the_user_gives_is_not_replaced_and_the_key_check_is_not_reaching():
     fake = _Fake(lambda a: False)
     assert _find(fake, {"t": {"params": {"projectSlug": "mine"}}}).untested and len(fake.calls) == 1

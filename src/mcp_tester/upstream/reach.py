@@ -133,14 +133,25 @@ class Reach:
     crash_args: dict = field(default_factory=dict)
 
     @property
+    def no_route(self) -> bool:
+        """It tried to call a host that is not impersonated. Only a short answer counts: a long one may just
+        be documentation that talks about connection errors."""
+        return not self.reached and len(self.answer) <= 500 and _NO_ROUTE.search(self.answer) is not None
+
+    @property
+    def silent(self) -> bool:
+        """...and it reported that failure as a success."""
+        return self.no_route and self.outcome == "result"
+
+    @property
     def untested(self) -> bool:
         """Rejected or failed before the API. A tool that succeeds without it just does not need it."""
-        return not self.reached and self.outcome != "result"
+        return not self.reached and (self.outcome != "result" or self.no_route)
 
     def note(self) -> str:
         if self.crash:
             return "it kills the server: left out of the scenarios, so that the other tools could be tested"
-        if _NO_ROUTE.search(self.answer):
+        if self.no_route:
             return "it could not connect: it may call a host that is not in `--host`"
         return "give it real arguments with `--tool-args`"
 
