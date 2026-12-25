@@ -35,7 +35,7 @@ jobs:
           - group: intermediaries-and-upstream
             files: tests/test_intermediary.py tests/test_upstream.py
           - group: workers-and-reports
-            files: tests/test_workers.py tests/test_audit.py tests/test_code_exec.py tests/test_origin.py tests/test_triage.py
+            files: tests/test_workers.py tests/test_audit.py tests/test_code_exec.py tests/test_origin.py tests/test_reach.py tests/test_triage.py
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6

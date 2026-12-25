@@ -436,6 +436,9 @@ def cmd_upstream(a) -> int:
     n = sum(len(c.problems) for r in results for c in r.calls) + sum(len(r.problems) for r in results)
     by = {v: sum(g.count for g in cfg.triage if g.verdict == v) for v in ("report", "check", "theoretical")}
     n += cfg.audit_problems
+    untested = sum(r.untested for r in cfg.reach)
+    if untested:
+        print(f"not tested: {untested} of {len(cfg.reach)} tools never called the API (see the report)")
     print(f"violations: {n} (audit: {cfg.audit_problems}); worth reporting: {by['report']}, to check first: "
           f"{by['check']}, theoretical: {by['theoretical']}\nreport: {Path(a.out) / 'upstream.md'}")
     return 0

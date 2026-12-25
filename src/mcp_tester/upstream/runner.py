@@ -287,6 +287,7 @@ class UpstreamConfig:
     # A Cloudflare Worker (transport/workers.py) instead of image + command; always over HTTP.
     worker: WorkerProject | None = None
     audit_problems: int = 0  # set by run_all
+    reach: list = field(default_factory=list)  # reach.Reach per tool, set by run_all
     tool_defs: dict[str, dict] = field(default_factory=dict)  # name -> tool, as listed by the server
     triage: list = field(default_factory=list)  # triage.Group, set by write
 
@@ -505,10 +506,14 @@ def run_all(cfg: UpstreamConfig, out: Path, log=print) -> list[ScenarioResult]:
     results = []
     audit_calls: list = []
     try:
+        cfg.reach = find_reach(cfg, api, log=log)
+        for r in cfg.reach:
+            if r.reached:
+                cfg.tool_args.setdefault(r.tool, r.args)
         if cfg.audit:
             audit_calls = run_audit_pass(cfg, api, log=log)
         from .audit import offline_tools
-        offline = offline_tools(audit_calls)
+        offline = offline_tools(audit_calls) | {r.tool for r in cfg.reach if not r.reached}
         for i, s in enumerate(names):
             results.append(run_scenario(cfg, api, s, i, log=log, offline=offline))
     finally:
@@ -539,6 +544,34 @@ def _isolation(cfg: UpstreamConfig, api: FakeApiContainer, target: Target, conn,
                              min(cfg.hang_timeout, 60.0), minimal_args, log=log)
     finally:
         conn2.close()
+
+
+def find_reach(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> list:
+    """Arguments with which each tool calls the API (see reach.py)."""
+    from .reach import find_arguments
+    api.configure("ok", cfg.profile, cfg.healthy)
+    target, name = _target(cfg, api.ca, 998)
+    conn = None
+    try:
+        conn = target.connect(era="legacy")
+        if conn.initialize_response is None or conn.initialize_response.kind != "response":
+            log(f"[arguments] initialize failed: {_why(conn, target)}")
+            return []
+        tools, _, _ = conn.list_all("tools/list", "tools")
+        selected = [t for t in tools if (cfg.tools is None or t.get("name") in cfg.tools)
+                    and t.get("name") not in cfg.exclude_tools]
+        return find_arguments(conn, api, selected, cfg.tool_args, min(cfg.hang_timeout, 30.0), minimal_args,
+                              cfg.healthy, log=log)
+    except Exception as e:  # like the audit: it must not stop the scenarios
+        log(f"[arguments] harness error: {type(e).__name__}: {e}")
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+        if target.http is not None:
+            from ..transport.http import stop_server
+            stop_server(target.http)
+        docker_kill(name)
 
 
 def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> list:
@@ -583,6 +616,7 @@ SEVERITY = {"crash": 0, "hang": 1, "secret-leak": 1, "unbounded-pagination": 1, 
 
 def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_calls: list | None = None) -> None:
     from ..report.writers import redact
+    from .reach import markdown as reach_markdown
     from .triage import classify_tools, markdown, triage
     out.mkdir(parents=True, exist_ok=True)
     found = [(k, r.scenario, "*", d) for r in results for k, d in r.problems]
@@ -593,6 +627,7 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_c
     data = {"image": cfg.image, "command": cfg.worker.describe() if cfg.worker else cfg.command, "profile": cfg.profile, "hosts": cfg.hosts,
             "openapi": cfg.openapi_source, "runtime": cfg.worker.describe_runtime() if cfg.worker else None,
             "base_url_env": cfg.base_url_env, "hang_timeout": cfg.hang_timeout,
+            "arguments": [r.to_dict() for r in cfg.reach],
             "tool_access": access, "triage": [g.to_dict() for g in cfg.triage],
             "audit": [c.to_dict() for c in audit_calls or []],
             "scenarios": [r.to_dict() for r in results]}
@@ -607,7 +642,7 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_c
              + (f"; OpenAPI: `{cfg.openapi_source}` ({len(cfg.openapi_routes or [])} operations)"
                 if cfg.openapi_source else ""),
              *([f"- runtime: {cfg.worker.describe_runtime()}"] if cfg.worker else []),
-             f"- hang timeout: {cfg.hang_timeout:.0f}s", "", *markdown(cfg.triage), "", "## Scenarios", "",
+             f"- hang timeout: {cfg.hang_timeout:.0f}s", "", *reach_markdown(cfg.reach), *markdown(cfg.triage), "", "## Scenarios", "",
              "Legend: `ok` result, `err` tool error (isError), `RPC` JSON-RPC error, `HANG`, `CRASH`; "
              "`!` = property violated.", "",
              "| scenario | expect | upstream reqs | " + " | ".join(tools) + " | alive |",

@@ -25,6 +25,18 @@ mcp-tester upstream --image my-server:latest --cmd "node build/index.js" \
   so its hard-coded HTTPS URL works unchanged. If the server has a base-URL
   setting, `--base-url-env VAR=URL` is enough.
 
+## Tools that never reach the API
+
+A tool that rejects its arguments never calls the API, so nothing is tested.
+Before the scenarios, each tool is called alone. If its required arguments are
+not enough, the tester also fills in the optional ones, with the examples in
+their descriptions (`gh/org/project`, a URL, a UUID...), and keeps the first set
+that reaches the API.
+
+The tools that still do not are listed at the top of the report, under **Not
+tested**, with what they answered. Give those real arguments with `--tool-args`,
+or the missing API host with `--host`.
+
 ## What it checks
 
 For each of 34 scenarios (malformed, huge or deeply nested bodies, odd status
