@@ -146,12 +146,12 @@ Each one was reported with a way to reproduce it.
 | [Arcade MCP](https://github.com/ArcadeAI/arcade-mcp) | Any request opened a new session, so the session limit did nothing. Fixed by the maintainers after the report. | [#1060](https://github.com/ArcadeAI/arcade-mcp/pull/1060) · [#1064](https://github.com/ArcadeAI/arcade-mcp/pull/1064) |
 | [FastMCP](https://github.com/PrefectHQ/fastmcp) | A proxy rejected `ping` from clients on the older protocol. | [#7082](https://github.com/PrefectHQ/fastmcp/issues/7082) · [#7454](https://github.com/PrefectHQ/fastmcp/pull/7454) |
 | [ToolHive](https://github.com/stacklok/toolhive) | Integers above 2^53 were rounded. | [#7519](https://github.com/stacklok/toolhive/issues/7519) · [#7629](https://github.com/stacklok/toolhive/pull/7629) |
+| [ToolHive](https://github.com/stacklok/toolhive) | Cancellations never reached the server behind the proxy. | [#7480](https://github.com/stacklok/toolhive/issues/7480) · [#7481](https://github.com/stacklok/toolhive/pull/7481) |
 
 ### Reported
 
 | Project | Bug | Links |
 |---|---|---|
-| [ToolHive](https://github.com/stacklok/toolhive) | Cancellations never reached the server behind the proxy. | [#7480](https://github.com/stacklok/toolhive/issues/7480) · [#7481](https://github.com/stacklok/toolhive/pull/7481) |
 | [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) | A notification during startup switched the server to the older protocol. | [#3236](https://github.com/modelcontextprotocol/typescript-sdk/issues/3236) · [#3237](https://github.com/modelcontextprotocol/typescript-sdk/pull/3237) |
 | [Exa MCP](https://github.com/exa-labs/exa-mcp-server) | Some tools never returned when the API stopped responding. | [#483](https://github.com/exa-labs/exa-mcp-server/issues/483) · [#484](https://github.com/exa-labs/exa-mcp-server/pull/484) |
 | [Exa MCP](https://github.com/exa-labs/exa-mcp-server) | An unexpected API answer read as "no results" instead of an error. | [#503](https://github.com/exa-labs/exa-mcp-server/pull/503) |
