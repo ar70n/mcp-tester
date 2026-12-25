@@ -493,7 +493,7 @@ def run_code_probes(conn, api, tools, tool_args, timeout, secret, minimal_args, 
 @dataclass
 class AuditCall:
     tool: str
-    round: str  # plain | inject | ssrf | isolation
+    round: str  # arguments (reach.py) | plain | inject | ssrf | isolation
     args: dict
     outcome: str
     requests: list[dict]
@@ -525,10 +525,11 @@ def check_call(call: AuditCall, tool: dict, read_only: bool, ops: list[Operation
                 call.problems.append(p)
 
 
-def run_audit(conn, api, tools: list[dict], tool_args: dict, timeout: float, read_only: bool,
-              ops: list[Operation], secret: str | None, minimal_args, log=print) -> list[AuditCall]:
+def run_audit(server, api, tools: list[dict], tool_args: dict, timeout: float, read_only: bool,
+              ops: list[Operation], secret: str | None, minimal_args, why_dead, log=print) -> list[AuditCall]:
     """Call every tool alone, twice (plain and injected arguments), and check
-    the requests each call made. ``conn`` is an initialized connection and
+    the requests each call made. ``server`` has the initialized connection
+    (``conn``) and is started again when a call kills it;
     ``api`` the fake API, configured with scenario ``ok``."""
     calls: list[AuditCall] = []
     plans = []
@@ -548,6 +549,7 @@ def run_audit(conn, api, tools: list[dict], tool_args: dict, timeout: float, rea
             plans.append((t, "ssrf", probe))
     seen = len(api.requests())
     for t, rnd, args in plans:
+        conn = server.conn
         msg = conn.build("tools/call", {"name": t["name"], "arguments": args})
         conn.send(msg)
         m = conn.client.wait_response(msg["id"], timeout)
@@ -564,9 +566,12 @@ def run_audit(conn, api, tools: list[dict], tool_args: dict, timeout: float, rea
         seen = len(reqs)
         check_call(call, t, read_only, ops, secret)
         calls.append(call)
-        if outcome == "crash":
-            break
-    calls += run_code_probes(conn, api, tools, tool_args, timeout, secret, minimal_args, SSRF_HOST, log=log)
+        if not conn.status().alive:
+            call.problems.append(("crash", why_dead(conn)))
+            if not server.restart():
+                log(f"[audit] stopped after {len(calls)} of {len(plans)} calls: the server does not start again")
+                return calls
+    calls += run_code_probes(server.conn, api, tools, tool_args, timeout, secret, minimal_args, SSRF_HOST, log=log)
     n = sum(len(c.problems) for c in calls)
     log(f"[audit] {len(calls)} calls, {n} problems")
     return calls

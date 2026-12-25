@@ -103,3 +103,55 @@ def test_a_dead_workers_runtime_is_not_a_crash_of_the_project():
 def test_a_slow_answer_is_only_informational():
     g = triage([("slow-answer", "stall", "t", "answered after 60s")], {"t": "read"})[0]
     assert g.verdict == "info" and "--hang-timeout" in g.to_dict()["advice"]
+
+
+def test_a_server_blocked_by_one_call_is_told_from_tools_that_hang():
+    from mcp_tester.upstream.runner import blocked_calls
+
+    def hung(*names):
+        return [CallResult(n, {}, "hang", 20.0, problems=[("hang", "x")]) for n in names]
+    kind, detail = blocked_calls(hung("a", "b", "c", "d"), 1, set())
+    assert kind == "blocked-server" and "4 calls hang but only 1 request" in detail
+    assert blocked_calls(hung("a", "b", "c", "d"), 4, set()) is None  # each sent its request
+    assert blocked_calls(hung("a", "b"), 1, set()) is None  # too few to tell
+    calls = hung("a", "b", "c", "local")
+    assert "also local" in blocked_calls(calls, 1, {"local"})[1]
+    assert calls[-1].problems == []  # it waits for the others: not a hang of its own
+    assert verdict(score("blocked-server", "stall", "-")) == "report"
+
+
+def test_a_crash_is_of_the_tool_that_causes_it():
+    from types import SimpleNamespace
+
+    from mcp_tester.upstream.runner import one_by_one
+
+    class Server:
+        """Tool "bad" kills it; the rest answer."""
+        starts = 0
+
+        def restart(self):
+            self.starts, self.dead, self.conn = self.starts + 1, False, self
+            self.client = self
+            self.transcript = SimpleNamespace(stderr=lambda: ["node:events:485", "Error: ENOENT: no such file", "  at x"])
+            return True
+
+        def status(self):
+            return SimpleNamespace(alive=not self.dead, describe=lambda: "exited with code 1")
+
+        def build(self, method, params):
+            return {"id": 1, **params}
+
+        def send(self, msg):
+            self.dead = msg["name"] == "bad"
+
+        def wait_response(self, mid, timeout):
+            if self.dead:
+                return None
+            return SimpleNamespace(kind="response", raw="{}", result={"isError": True, "content": []})
+
+    server = Server()
+    cfg = UpstreamConfig(image="x", command=[], profile="generic", env={}, secret=None, hosts=[])
+    calls = one_by_one(cfg, server, [("a", {}), ("bad", {}), ("b", {})], "tool-error", "status", None, settle=0)
+    assert [(c.tool, c.outcome, [k for k, _ in c.problems]) for c in calls] == [
+        ("a", "tool-error", []), ("bad", "crash", ["crash"]), ("b", "tool-error", [])]
+    assert "ENOENT" in calls[1].text and server.starts == 2

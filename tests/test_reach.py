@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from mcp_tester.upstream.audit import INJECT, SSRF_URL, injected_args, ssrf_args
@@ -55,18 +57,31 @@ class _Msg:
 class _Fake:
     """Client, connection and API in one: the tool calls the API when ``accepts`` its arguments."""
 
-    def __init__(self, accepts, path="/v1/x"):
+    def __init__(self, accepts, path="/v1/x", kills=lambda a: False):
         self.accepts, self.path, self.log, self.calls, self.client = accepts, path, [], [], self
+        self.kills, self.dead, self.restarts, self.conn = kills, False, 0, self
+
+    def status(self):
+        return SimpleNamespace(alive=not self.dead, describe=lambda: "exited with code 1")
+
+    def restart(self):
+        self.dead, self.restarts = False, self.restarts + 1
+        return True
 
     def build(self, method, params):
         return {"id": 1, **params}
 
     def send(self, msg):
         self.calls.append(msg["arguments"])
+        if self.kills(msg["arguments"]):
+            self.dead = True
+            return
         if self.accepts(msg["arguments"]):
             self.log.append({"path": self.path})
 
     def wait_response(self, mid, timeout):
+        if self.dead:
+            return None
         return _Msg("Provide projectSlug or projectURL")
 
     def requests(self):
@@ -75,7 +90,8 @@ class _Fake:
 
 def _find(fake, tool_args=None, healthy=()):
     tool = {"name": "t", "inputSchema": WRAPPED}
-    return find_arguments(fake, fake, [tool], tool_args or {}, 1, minimal_args, list(healthy), settle=0,
+    return find_arguments(fake, fake, [tool], tool_args or {}, 1, minimal_args, list(healthy),
+                          lambda conn: "exited with code 1", settle=0,
                           log=lambda *_: None)[0]
 
 
@@ -101,3 +117,14 @@ def test_what_the_user_gives_is_not_replaced_and_the_key_check_is_not_reaching()
     fake = _Fake(lambda a: False)
     assert _find(fake, {"t": {"params": {"projectSlug": "mine"}}}).untested and len(fake.calls) == 1
     assert _find(_Fake(lambda a: True, "/me"), healthy=["/me"]).untested
+
+
+def test_arguments_that_kill_the_server_are_reported_and_others_tried():
+    slug = lambda a: "projectSlug" in a.get("params", {})
+    fake = _Fake(slug, kills=lambda a: a == {})
+    r = _find(fake)
+    assert r.reached and r.crash == "exited with code 1" and r.crash_args == {} and fake.restarts == 1
+    always = _Fake(slug, kills=lambda a: True)
+    r = _find(always)
+    assert r.untested and r.outcome == "crash" and len(always.calls) == 2 and always.restarts == 2
+    assert "left out" in r.note()
