@@ -71,6 +71,7 @@ LIKELIHOOD: dict[str, tuple[int, str]] = {
     # audit rounds: no API fault involved
     "audit/plain": (COMMON, "happens with ordinary arguments and answers"),
     "audit/arguments": (COMMON, "happens with ordinary arguments"),
+    "audit/connect": (OCCASIONAL, "a connection that fails"),
     "audit/isolation": (COMMON, "two users at the same time are enough"),
     "audit/inject": (OCCASIONAL, "needs a hostile argument (prompt injection)"),
     "audit/code": (COMMON, "any client that can call the code tool"),

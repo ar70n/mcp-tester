@@ -29,3 +29,21 @@ The test suite runs the tester against the mock server:
 ```sh
 uv run pytest
 ```
+
+## Known bugs in real servers
+
+The mock server cannot show that a change broke the tests of real servers.
+`tests/regression` pins released servers that have known bugs and runs them in
+both modes, with every fault scenario. It needs Docker, npm and uv.
+
+```sh
+# fails if a known bug is no longer found (runs on every pull request)
+uv run python tests/regression/run.py check
+
+# also runs an older tester, and lists every finding that was lost or added
+uv run python tests/regression/run.py compare --base origin/main
+```
+
+Name targets to run only those (`check notion mapbox`). To add one, pin its
+version in `tests/regression/targets.toml` and list the bugs it must show;
+only bugs that are already public belong there.

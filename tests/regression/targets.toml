@@ -1,0 +1,104 @@
+# Released servers with known, already public bugs, pinned to the version that
+# has them. run.py tests each one and fails if the tester stops finding a bug.
+#
+# npm / pypi     package to install into the image (default command: `cmd`)
+# upstream       arguments of `mcp-tester upstream` (all scenarios are run)
+# run            arguments of `mcp-tester run`; {image} runs `cmd` in Docker,
+#                {app} is the directory with the installed package
+# known.upstream [kind, scenario glob, tool glob]: at least one finding must match
+# known.run      check ids: each must have a finding
+
+[notion]
+npm = "@notionhq/notion-mcp-server@2.7.0"
+cmd = "node /app/node_modules/@notionhq/notion-mcp-server/bin/cli.mjs"
+upstream = ["--host", "api.notion.com", "--secret-env", "NOTION_TOKEN"]
+run = ["--env", "NOTION_TOKEN=ntn_test"]
+known.upstream = [["hang", "stall", "*"], ["hang", "trickle", "*"], ["silent-failure", "500-html", "*"]]
+
+[mapbox]
+npm = "@mapbox/mcp-server@0.20.1"
+cmd = "node /app/node_modules/@mapbox/mcp-server/dist/esm/index.js"
+upstream = ["--host", "api.mapbox.com", "--secret-env", "MAPBOX_ACCESS_TOKEN", "--secret-prefix", "pk.eyJ1IjoibWNwdCJ9."]
+run = ["--env", "MAPBOX_ACCESS_TOKEN=pk.eyJ1IjoibWNwdCJ9.test"]
+known.upstream = [["hang", "stall", "*"], ["hang", "trickle", "*"]]
+
+[perplexity]
+npm = "@perplexity-ai/mcp-server@1.5.0"
+cmd = "node /app/node_modules/@perplexity-ai/mcp-server/dist/index.js"
+upstream = ["--profile", "perplexity", "--host", "api.perplexity.ai", "--secret-env", "PERPLEXITY_API_KEY", "--secret-prefix", "pplx-"]
+run = ["--env", "PERPLEXITY_API_KEY=pplx-test"]
+known.upstream = [["hang", "trickle", "*"]]
+
+[tavily]
+npm = "tavily-mcp@0.2.22"
+cmd = "node /app/node_modules/tavily-mcp/build/index.js"
+upstream = ["--profile", "tavily", "--host", "api.tavily.com", "--secret-env", "TAVILY_API_KEY", "--secret-prefix", "tvly-"]
+run = ["--env", "TAVILY_API_KEY=tvly-test"]
+known.upstream = [["protocol-error", "*", "*"], ["silent-failure", "*", "*"]]
+
+[exa]
+npm = "exa-mcp-server@3.7.0"
+cmd = "node /app/node_modules/exa-mcp-server/dist/stdio.cjs"
+upstream = ["--profile", "exa", "--host", "api.exa.ai", "--secret-env", "EXA_API_KEY"]
+run = ["--env", "EXA_API_KEY=test"]
+known.upstream = [["hang", "stall", "*"], ["silent-failure", "*", "*"]]
+
+[firecrawl]
+npm = "firecrawl-mcp@3.47.0"
+cmd = "node /app/node_modules/firecrawl-mcp/dist/index.js"
+upstream = ["--profile", "firecrawl", "--host", "api.firecrawl.dev", "--secret-env", "FIRECRAWL_API_KEY", "--secret-prefix", "fc-"]
+run = ["--env", "FIRECRAWL_API_KEY=fc-test"]
+known.upstream = [["unbounded-pagination", "pagination-loop", "*"]]
+
+[supabase]
+npm = "@supabase/mcp-server-supabase@0.21.0"
+cmd = "node /app/node_modules/@supabase/mcp-server-supabase/dist/cli.js"
+upstream = ["--profile", "supabase", "--host", "api.supabase.com", "--host", "supabase.com", "--secret-env", "SUPABASE_ACCESS_TOKEN", "--secret-prefix", "sbp_"]
+run = ["--env", "SUPABASE_ACCESS_TOKEN=sbp_test"]
+known.upstream = [["hang", "stall", "*"]]
+
+[vapi]
+npm = "@vapi-ai/mcp-server@0.5.1"
+cmd = "node /app/node_modules/@vapi-ai/mcp-server/dist/index.js"
+upstream = ["--host", "api.vapi.ai", "--secret-env", "VAPI_TOKEN"]
+run = ["--env", "VAPI_TOKEN=test"]
+known.upstream = [["hang", "trickle", "*"]]
+
+[netlify]
+npm = "@netlify/mcp@1.23.0"
+cmd = "node /app/node_modules/@netlify/mcp/dist/netlify-mcp.js"
+upstream = ["--host", "api.netlify.com", "--secret-env", "NETLIFY_PERSONAL_ACCESS_TOKEN", "--secret-prefix", "nfp_"]
+run = ["--env", "NETLIFY_PERSONAL_ACCESS_TOKEN=nfp_test"]
+known.upstream = [["crash", "*", "netlify-deploy-services-updater"]]
+
+[cartesia]
+pypi = "cartesia-mcp==1.24.0"
+cmd = "python -m cartesia_mcp.server"
+upstream = ["--host", "api.cartesia.ai", "--secret-env", "CARTESIA_API_KEY"]
+run = ["--env", "CARTESIA_API_KEY=test"]
+known.upstream = [["hang", "trickle", "*"]]
+
+# Protocol bugs: `run` only
+
+[mcp-remote]
+npm = "mcp-remote@0.17.3"
+run = ["--stdio", "node {app}/node_modules/mcp-remote/dist/proxy.js {spy_url} --allow-http --transport http-only --protocol auto", "--checks", "cancel.through-intermediary*", "--no-fuzz"]
+known.run = ["cancel.through-intermediary"]
+
+[fastmcp]
+pypi = "fastmcp==4.2.10"
+run = ["--stdio", "{python} {servers}/fastmcp_proxy.py {spy}", "--env", "PYTHONPATH={app}", "--spy-era", "modern", "--checks", "legacy.*", "cancel.through-intermediary*", "--no-fuzz"]
+known.run = ["legacy.ping"]
+
+# Its public session bug (any request opened a session) is not visible to a
+# client, so this one checks the wrong status code for an unknown session.
+[arcade]
+pypi = "arcade-mcp-server==1.33.3"
+run = ["--http-cmd", "{python} {servers}/arcade_http.py {port}", "--env", "PYTHONPATH={app}"]
+known.run = ["http.legacy-session"]
+
+[typescript-sdk]
+npm = "@modelcontextprotocol/server@2.6.0 @modelcontextprotocol/node@2.1.3 zod@4"
+copy = "../../examples/sdk-baselines/typescript-v2/server.mjs"
+run = ["--stdio", "node {app}/server.mjs", "--sdk", "none"]
+known.run = ["era.notification-keeps-era"]
