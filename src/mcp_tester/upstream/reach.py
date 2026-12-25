@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
 from .fakeapi import is_healthy
@@ -129,6 +129,8 @@ class Reach:
     tried: int
     outcome: str  # result if any arguments gave one, else of the most complete: tool-error | rpc-error | hang | crash
     answer: str = ""
+    crash: str = ""  # how the server died, if some arguments killed it
+    crash_args: dict = field(default_factory=dict)
 
     @property
     def untested(self) -> bool:
@@ -136,19 +138,22 @@ class Reach:
         return not self.reached and self.outcome != "result"
 
     def note(self) -> str:
+        if self.crash:
+            return "it kills the server: left out of the scenarios, so that the other tools could be tested"
         if _NO_ROUTE.search(self.answer):
             return "it could not connect: it may call a host that is not in `--host`"
         return "give it real arguments with `--tool-args`"
 
     def to_dict(self) -> dict:
         return {"tool": self.tool, "reached": self.reached, "args": self.args, "tried": self.tried,
-                "outcome": self.outcome, "answer": self.answer[:300]}
+                "outcome": self.outcome, "answer": self.answer[:300], "crash": self.crash}
 
 
-def find_arguments(conn, api, tools: list[dict], tool_args: dict[str, dict], timeout: float, minimal_args: Callable,
-                   healthy: list[str], settle: float = 0.3, log=print) -> list[Reach]:
-    """Call each tool alone until it reaches the API. ``conn`` is initialized
-    and ``api`` configured with the control answers. Requests to ``healthy``
+def find_arguments(server, api, tools: list[dict], tool_args: dict[str, dict], timeout: float, minimal_args: Callable,
+                   healthy: list[str], why_dead: Callable, settle: float = 0.3, log=print) -> list[Reach]:
+    """Call each tool alone until it reaches the API. ``server`` has
+    the initialized connection (``conn``) and is started again when a call
+    kills it; ``api`` is configured with the control answers. Requests to ``healthy``
     paths (the check of the caller's key) do not count."""
     out = []
     seen = len(api.requests())
@@ -163,7 +168,9 @@ def find_arguments(conn, api, tools: list[dict], tool_args: dict[str, dict], tim
         found = None
         outcome = answer = ""
         most = 0
+        crash, crash_args = "", {}
         for n, args in enumerate(plans, 1):
+            conn = server.conn
             msg = conn.build("tools/call", {"name": name, "arguments": args})
             conn.send(msg)
             m = conn.client.wait_response(msg["id"], timeout)
@@ -175,18 +182,29 @@ def find_arguments(conn, api, tools: list[dict], tool_args: dict[str, dict], tim
             size = len(json.dumps(args))
             if outcome != "result" and (got == "result" or size > most):  # the most complete arguments tell most
                 outcome, answer, most = got, text, size
+            if not conn.status().alive:
+                first_crash, crash = not crash, crash or why_dead(conn)
+                crash_args = crash_args or args
+                if not server.restart():
+                    log(f"[arguments] stopped at {name}: the server does not start again")
+                    return [*out, Reach(name, False, first, n, "crash", crash, crash, crash_args)]
+                if first_crash:  # other arguments may be fine
+                    continue
+                break
             if sent:
                 found = args
                 break
             if m is None:  # hung or dead without the API: more arguments will not tell
                 break
-        out.append(Reach(name, found is not None, found if found is not None else first, n, outcome, answer))
-        if m is None and not conn.status().alive:
-            break  # the tools left are simply called with their minimal arguments
+        if crash and found is None:
+            outcome, answer = "crash", crash
+        out.append(Reach(name, found is not None, found if found is not None else first, n, outcome, answer,
+                         crash, crash_args))
     better = [r.tool for r in out if r.reached and r.tried > 1]
     untested = [r.tool for r in out if r.untested]
     log(f"[arguments] {sum(r.reached for r in out)} of {len(tools)} tools reach the API"
         + (f", {len(better)} of them with arguments taken from their descriptions" if better else "")
+        + (f"; CRASH: {', '.join(r.tool for r in out if r.crash)}" if any(r.crash for r in out) else "")
         + (f"; NOT TESTED: {', '.join(untested)}" if untested else ""))
     return out
 

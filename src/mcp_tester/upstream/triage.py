@@ -70,6 +70,7 @@ LIKELIHOOD: dict[str, tuple[int, str]] = {
     "trickle": (RARE, "a body that never ends but never stops either"),
     # audit rounds: no API fault involved
     "audit/plain": (COMMON, "happens with ordinary arguments and answers"),
+    "audit/arguments": (COMMON, "happens with ordinary arguments"),
     "audit/isolation": (COMMON, "two users at the same time are enough"),
     "audit/inject": (OCCASIONAL, "needs a hostile argument (prompt injection)"),
     "audit/code": (COMMON, "any client that can call the code tool"),
@@ -81,6 +82,7 @@ IMPACT: dict[str, int] = {
     "crash": HIGH, "secret-leak": HIGH, "path-injection": HIGH, "key-to-arbitrary-host": HIGH,
     "cross-session-credential": HIGH, "readonly-write": HIGH,
     "code-env-exposure": HIGH, "code-network-egress": HIGH, "code-file-read": HIGH,
+    "blocked-server": HIGH,  # one stuck call stops every tool, also for other requests of the client
     "hang": MEDIUM, "invalid": MEDIUM, "unbounded-pagination": MEDIUM, "key-on-redirect": MEDIUM,
     "key-in-url": MEDIUM, "spec-mismatch": MEDIUM,
     "silent-failure": LOW,  # MEDIUM for writes: the model believes that something was done
@@ -188,6 +190,8 @@ def advice(kind: str, scenarios: list[str], access: str) -> str:
     if kind == "runtime-crash":
         return ("workerd died, not the project's code, and production does not run the version pinned here: repeat it "
                 "with the latest wrangler. The calls lost with it are not judged")
+    if kind == "blocked-server":
+        return "look for a pool of one worker, a lock or a shared request; a timeout on the API call limits the damage"
     if kind == "slow-answer":
         return "not a hang: raise --hang-timeout above the tool's own limit"
     if kind == "secret-leak" and set(scenarios) == {"400-echo-headers"}:

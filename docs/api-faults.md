@@ -43,7 +43,11 @@ For each of 34 scenarios (malformed, huge or deeply nested bodies, odd status
 codes, echoed requests, redirects, stalls, a next-page pointer that never
 advances...) every tool is called once and checked for:
 
-- a crash or a hang;
+- a crash or a hang. If the server dies, the calls are repeated one at a time to
+  find the tool that kills it. A tool that already does with ordinary arguments
+  is reported once and left out, so the others can be tested;
+- `blocked-server`: many calls hang, but few of their requests reached the API,
+  so one stuck call keeps the others waiting;
 - a JSON-RPC error where the spec expects a tool error (`isError: true`);
 - stack traces in the output;
 - the API key (a random canary) coming back;
