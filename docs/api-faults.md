@@ -37,6 +37,19 @@ The tools that still do not are listed at the top of the report, under **Not
 tested**, with what they answered. Give those real arguments with `--tool-args`,
 or the missing API host with `--host`.
 
+Some servers check a login or a licence before every call, often on another
+host. The fault must not stop there, and the check may expect a given answer:
+
+```sh
+mcp-tester upstream ... --host api.vendor.com --host auth.vendor.com \
+  --healthy-path 'auth.vendor.com/*' \
+  --fixed-response 'auth.vendor.com/check={"allowed": true}'
+```
+
+`--healthy-path` keeps the normal answer of the profile in every scenario, and
+`--fixed-response` gives the body you write. Both take a path (`/me`) or a host
+and a path, with `*` as a wildcard. The audit leaves these requests out.
+
 ## What it checks
 
 For each of 34 scenarios (malformed, huge or deeply nested bodies, odd status

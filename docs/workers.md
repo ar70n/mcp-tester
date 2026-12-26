@@ -37,7 +37,7 @@ The tester runs the project's own `wrangler dev` in a container:
 | `--worker-env NAME` | Environment of the configuration (`wrangler --env`). |
 | `--worker-arg ARG` | Extra argument for `wrangler dev`, such as another entry point. |
 | `--worker-with CMD` | Starts `CMD` first in the same container, for a Worker that forwards `/mcp` to a backend. Use `--docker IMAGE` (`run`) or `--image IMAGE` (`upstream`) if it needs more than Node. |
-| `--healthy-path GLOB` | (`upstream`) An API path that keeps answering normally in every scenario. For servers that check the caller's key on each request: without it, the fault stops at that check and never reaches the tools. |
+| `--healthy-path GLOB` | (`upstream`) An API path that keeps answering normally in every scenario. For servers that check the caller's key on each request: without it, the fault stops at that check and never reaches the tools. If the check expects a given answer, use [`--fixed-response`](api-faults.md#tools-that-never-reach-the-api). |
 
 Many Workers check the caller's key with the vendor's API before they answer
 anything, `initialize` included. For `run` on those, `--fake-api HOST` puts a

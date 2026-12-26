@@ -428,7 +428,7 @@ def cmd_upstream(a) -> int:
                          hang_timeout=a.hang_timeout, memory=a.docker_memory or "1g", worker=worker, extra_docker=list(a.docker_arg),
                          http_port=a.http_port, http_path=a.path, headers=headers,
                          openapi_routes=openapi_routes, openapi_source=a.openapi,
-                         healthy=list(a.healthy_path), audit=not a.no_audit, openapi_ops=openapi_ops, read_only=a.read_only)
+                         healthy=list(a.healthy_path), fixed=list(a.fixed_response), audit=not a.no_audit, openapi_ops=openapi_ops, read_only=a.read_only)
     try:
         results = run_all(cfg, Path(a.out))
     finally:
@@ -520,7 +520,11 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--healthy-path", action="append", default=[], metavar="GLOB",
                     help="API path that keeps its normal answer in every scenario (repeatable), e.g. "
                          "'/client/v4/user' for a server that checks the caller's key before each request: otherwise "
-                         "the fault stops at that check and never reaches the tools")
+                         "the fault stops at that check and never reaches the tools. Start it with a host name to match "
+                         "only that host: 'auth.example.com/*'")
+    up.add_argument("--fixed-response", action="append", type=_kv, default=[], metavar="GLOB=BODY",
+                    help="like --healthy-path, but with this answer (repeatable), for a login or licence check that "
+                         "expects a given body, e.g. 'auth.example.com/check={\"allowed\": true}'")
     up.add_argument("--tool", action="append", metavar="NAME", help="only these tools (repeatable)")
     up.add_argument("--exclude-tool", action="append", default=[], metavar="NAME")
     up.add_argument("--tool-args", metavar="FILE", help='JSON {"tool": {"arg": value}} overriding minimal args')

@@ -187,7 +187,7 @@ def find_arguments(server, api, tools: list[dict], tool_args: dict[str, dict], t
             m = conn.client.wait_response(msg["id"], timeout)
             time.sleep(settle)  # requests sent after the answer
             reqs = api.requests()
-            sent = [r for r in reqs[seen:] if not is_healthy(r["path"], healthy)]
+            sent = [r for r in reqs[seen:] if not is_healthy(r["path"], healthy, r.get("host", ""))]
             seen = len(reqs)
             got, text = _outcome(m, conn)
             size = len(json.dumps(args))
