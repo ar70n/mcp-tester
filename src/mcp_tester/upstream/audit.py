@@ -50,6 +50,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any
 
+from .fakeapi import is_healthy
 from .openapi import METHODS, _resolve
 from .reach import envelope
 
@@ -526,11 +527,13 @@ def check_call(call: AuditCall, tool: dict, read_only: bool, ops: list[Operation
 
 
 def run_audit(server, api, tools: list[dict], tool_args: dict, timeout: float, read_only: bool,
-              ops: list[Operation], secret: str | None, minimal_args, why_dead, log=print) -> list[AuditCall]:
+              ops: list[Operation], secret: str | None, minimal_args, why_dead, log=print,
+              healthy: list[str] = ()) -> list[AuditCall]:
     """Call every tool alone, twice (plain and injected arguments), and check
     the requests each call made. ``server`` has the initialized connection
     (``conn``) and is started again when a call kills it;
-    ``api`` the fake API, configured with scenario ``ok``."""
+    ``api`` the fake API, configured with scenario ``ok``. Requests to
+    ``healthy`` paths (a login check) are not what the tool does: they are left out."""
     calls: list[AuditCall] = []
     plans = []
     for t in tools:
@@ -562,7 +565,8 @@ def run_audit(server, api, tools: list[dict], tool_args: dict, timeout: float, r
             outcome = "rpc-error" if m.kind == "error" else "invalid"
         time.sleep(0.3)  # requests sent after the answer (fire-and-forget) still belong to this call
         reqs = api.requests()
-        call = AuditCall(t["name"], rnd, args, outcome, reqs[seen:])
+        call = AuditCall(t["name"], rnd, args, outcome,
+                         [r for r in reqs[seen:] if not is_healthy(r["path"], healthy, r.get("host", ""))])
         seen = len(reqs)
         check_call(call, t, read_only, ops, secret)
         calls.append(call)

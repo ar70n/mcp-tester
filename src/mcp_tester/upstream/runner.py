@@ -59,6 +59,7 @@ from ..transport.stdio import StdioConfig
 from ..transport.workers import (DEFAULT_CPUS, RUNTIME_FATAL, STRIP_AUTH_DATE, STRIP_AUTH_FLAG, WorkerProject,
                                  worker_http)
 from . import fakeapi
+from .fakeapi import is_healthy
 
 FAKEAPI_IMAGE = "python:3.13-slim"
 REDIRECT_HOST = fakeapi.REDIRECT_TARGET
@@ -102,6 +103,7 @@ class FakeApiContainer:
         self.workdir = workdir
         self.name = f"mcpt-fakeapi-{RUN_ID}"
         self.ip: str | None = None
+        self.fixed: list[tuple[str, str]] = []  # (glob, body): answers that never change
 
     def start(self) -> None:
         ensure_internal_network()
@@ -138,7 +140,8 @@ class FakeApiContainer:
             return json.loads(resp.read() or b"null")
 
     def configure(self, scenario: str, profile: str, healthy: list[str] | None = None) -> None:
-        self.control("POST", "/config", {"scenario": scenario, "profile": profile, "healthy": healthy or []})
+        self.control("POST", "/config", {"scenario": scenario, "profile": profile, "healthy": healthy or [],
+                                         "fixed": self.fixed})
 
     def requests(self) -> list[dict]:
         return self.control("GET", "/requests")
@@ -288,6 +291,7 @@ class UpstreamConfig:
     openapi_ops: list | None = None
     read_only: bool = False
     healthy: list[str] = field(default_factory=list)  # API paths (globs) that no scenario breaks
+    fixed: list[tuple[str, str]] = field(default_factory=list)  # (glob, body): the same answer in every scenario
     # A Cloudflare Worker (transport/workers.py) instead of image + command; always over HTTP.
     worker: WorkerProject | None = None
     audit_problems: int = 0  # set by run_all
@@ -523,7 +527,8 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
         alive, _ = conn.liveness(timeout=10)
         status = conn.status().describe()
         if alive:
-            blocked = blocked_calls(calls, len(api.requests()), offline)
+            reached = sum(not is_healthy(r["path"], cfg.healthy, r["host"]) for r in api.requests())
+            blocked = blocked_calls(calls, reached, offline)
             if blocked:
                 problems.append(blocked)
         elif not conn.status().alive and not (cfg.worker is not None and RUNTIME_FATAL in status):
@@ -620,6 +625,8 @@ def run_all(cfg: UpstreamConfig, out: Path, log=print) -> list[ScenarioResult]:
         raise SystemExit("openssl is needed to create the throwaway CA")
     work = Path(tempfile.mkdtemp(prefix="mcpt-upstream-"))
     api = FakeApiContainer(cfg.hosts, work)
+    api.fixed = cfg.fixed
+    cfg.healthy = [*cfg.healthy, *(pattern for pattern, _ in cfg.fixed)]
     api.start()
     if cfg.openapi_routes is not None:
         api.control("POST", "/openapi", {"routes": cfg.openapi_routes})
@@ -698,7 +705,7 @@ def find_reach(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> list:
 def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> list:
     """The tools one at a time against the control answers (see audit.py)."""
     from .audit import AuditCall, offline_tools, run_audit
-    api.configure("ok", cfg.profile)
+    api.configure("ok", cfg.profile, cfg.healthy)
     server = Server(cfg, api, 999)
     try:
         failed = server.start()
@@ -707,7 +714,7 @@ def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> lis
             return []
         selected = [t for t in server.tools()[0] if t["name"] not in cfg.crashers]
         calls = run_audit(server, api, selected, cfg.tool_args, min(cfg.hang_timeout, 30.0), cfg.read_only,
-                          cfg.openapi_ops or [], cfg.secret, minimal_args, why_dead, log=log)
+                          cfg.openapi_ops or [], cfg.secret, minimal_args, why_dead, log=log, healthy=cfg.healthy)
         if server.target.http is not None and cfg.secret and any("{secret}" in v for v in cfg.headers.values()):
             calls += _isolation(cfg, api, server.target, server.conn,
                                 [t for t in selected if t["name"] not in offline_tools(calls)], log)

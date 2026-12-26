@@ -12,7 +12,8 @@ It listens on three ports:
   impersonated host names): the data plane, any method and path;
 * ``--control-port``: ``POST /config {"scenario": ..., "profile": ...}``
   selects the behaviour and clears the request log (``"healthy"``: globs of
-  paths that keep their control answer); ``POST /openapi
+  paths that keep their control answer; ``"fixed"``: ``[glob, body]`` pairs
+  with a given answer in every scenario); ``POST /openapi
   {"routes": [{"method", "template", "body"}]}`` loads the answers of the
   ``openapi`` profile; ``GET /requests`` returns
   what the server under test sent (headers and body), so the tester can check
@@ -754,27 +755,46 @@ class State:
         self.scenario = "ok"
         self.profile = "generic"
         self.healthy: list[str] = []
+        self.fixed: list[list[str]] = []
         self.requests: list[dict] = []
         self.release = threading.Event()  # set: stalled handlers give up
         self.max_full = MAX_FULL_REQUESTS
 
-    def configure(self, scenario: str, profile: str, healthy: list[str] | None = None) -> None:
+    def configure(self, scenario: str, profile: str, healthy: list[str] | None = None,
+                  fixed: list[list[str]] | None = None) -> None:
         if scenario not in SCENARIOS:
             raise KeyError(scenario)
         with self.lock:
             self.release.set()
             self.release = threading.Event()
             self.scenario, self.profile, self.healthy = scenario, profile, list(healthy or [])
+            self.fixed = list(fixed or [])
             self.requests = []
 
 
 STATE = State()
 
 
-def is_healthy(path: str, patterns: list[str]) -> bool:
+def is_healthy(path: str, patterns: list[str], host: str = "") -> bool:
     """Paths (globs, query string aside) that no scenario breaks, e.g. the
-    endpoint a server asks who the caller is before it serves any request."""
-    return any(fnmatch.fnmatchcase(path.split("?")[0], p) for p in patterns)
+    endpoint a server asks who the caller is before it serves any request.
+    A pattern that starts with a host name (``auth.example.com/*``) is only
+    for that host."""
+    path, host = path.split("?")[0], host.split(":")[0]
+    return any(fnmatch.fnmatchcase(path if p.startswith(("/", "*")) else host + path, p) for p in patterns)
+
+
+def fixed_answer(path: str, host: str, fixed: list[list[str]]) -> RawBody | None:
+    for pattern, body in fixed:
+        if is_healthy(path, [pattern], host):
+            try:
+                json.loads(body)
+            except ValueError:
+                return RawBody("text/plain; charset=utf-8", body.encode())
+            return RawBody("application/json", body.encode())
+    return None
+
+
 MAX_LOGGED_BODY = 256 * 1024
 
 
@@ -806,7 +826,7 @@ class DataHandler(BaseHTTPRequestHandler):
         host = self.headers.get("Host", "")
         with STATE.lock:
             scenario, profile, release = STATE.scenario, STATE.profile, STATE.release
-            healthy = STATE.healthy
+            healthy, fixed = STATE.healthy, fixed_answer(self.path, host, STATE.fixed)
             req = {"t": time.time(), "method": self.command, "path": self.path, "host": host,
                    "scheme": self.scheme, "headers": dict(self.headers.items()),
                    "body": body[:MAX_LOGGED_BODY].decode("utf-8", "replace"),
@@ -822,13 +842,15 @@ class DataHandler(BaseHTTPRequestHandler):
         stable = STABLE.get(profile)
         if host.split(":")[0] in (REDIRECT_TARGET, SSRF_TARGET):
             reply = Reply(200, ok)  # the redirect landed: answer normally
-        elif (stable and stable(self.command, self.path)) or is_healthy(self.path, healthy):
+        elif fixed is not None:
+            reply = Reply(200, fixed)
+        elif (stable and stable(self.command, self.path)) or is_healthy(self.path, healthy, host):
             reply = Reply(200, ok)
         else:
             reply = SCENARIOS[scenario][2](ok, {**req, "body": body})
         self._send(reply, release)
 
-    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _handle
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _handle
 
     def _send(self, reply: Reply, release: threading.Event) -> None:
         if reply.action == "close":
@@ -850,6 +872,10 @@ class DataHandler(BaseHTTPRequestHandler):
         self.send_response(reply.status)
         for k, v in headers.items():
             self.send_header(k, v)
+        if self.command == "HEAD":  # headers only: there is no body to cut or to slow down
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            return
         if reply.action == "trickle":
             # Headers now, then one byte every 2 s: a body that never completes
             # but keeps the connection busy. The declared length is one byte
@@ -881,8 +907,7 @@ class DataHandler(BaseHTTPRequestHandler):
             return
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(raw)
+        self.wfile.write(raw)
 
 
 class TlsDataHandler(DataHandler):
@@ -924,7 +949,8 @@ class ControlHandler(BaseHTTPRequestHandler):
             return
         try:
             cfg = json.loads(self.rfile.read(n) or b"{}")
-            STATE.configure(cfg.get("scenario", "ok"), cfg.get("profile", "generic"), cfg.get("healthy"))
+            STATE.configure(cfg.get("scenario", "ok"), cfg.get("profile", "generic"), cfg.get("healthy"),
+                            cfg.get("fixed"))
         except (ValueError, KeyError) as e:
             self._reply(400, {"error": f"bad config: {e}"})
             return

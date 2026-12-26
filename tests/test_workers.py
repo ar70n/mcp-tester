@@ -282,6 +282,20 @@ def test_healthy_paths_keep_their_answer_in_a_fault_scenario():
         code, me = status("/api/users/@me/?x=1")
         assert code == 200 and me["team"]["id"] == 1
         assert status("/api/projects/1/feature_flags/")[0] == 503
+
+        # a pattern with a host is only for that host; a fixed answer wins
+        state.configure("503-json", "generic", ["127.0.0.1/me"],
+                        [["127.0.0.1/check", '{"allowed": true}'], ["auth.example.com/*", "{}"]])
+        assert status("/me")[0] == 200
+        assert status("/check?x=1") == (200, {"allowed": True})
+        assert status("/other")[0] == 503
+        c = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        for method, path, code in (("HEAD", "/me", 200), ("HEAD", "/other", 503), ("GET", "/me", 200)):
+            c.request(method, path)  # on one connection: a HEAD answer must not carry a body
+            r = c.getresponse()
+            assert r.status == code and bool(r.read()) == (method == "GET")
+        assert fakeapi.is_healthy("/a", ["auth.example.com/*"], "auth.example.com:443")
+        assert not fakeapi.is_healthy("/a", ["auth.example.com/*"], "api.example.com")
     finally:
         server.shutdown()
         state.configure("ok", "generic")
