@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import time
+import types
 
-from mcp_tester.upstream import fakeapi
+import pytest
+
+from mcp_tester.upstream import fakeapi, runner
 from mcp_tester.upstream.audit import AuditCall, operations
-from mcp_tester.upstream.runner import CallResult, ScenarioResult, UpstreamConfig, write
+from mcp_tester.upstream.runner import CallResult, ScenarioResult, UpstreamConfig, declared_wait, write
 from mcp_tester.upstream.triage import LIKELIHOOD, classify_tools, score, tool_access, triage, verdict
 
 
@@ -103,6 +107,59 @@ def test_a_dead_workers_runtime_is_not_a_crash_of_the_project():
 def test_a_slow_answer_is_only_informational():
     g = triage([("slow-answer", "stall", "t", "answered after 60s")], {"t": "read"})[0]
     assert g.verdict == "info" and "--hang-timeout" in g.to_dict()["advice"]
+
+
+@pytest.mark.parametrize("text, seconds", [
+    ("Streams a job. Polls for up to 5 minutes.", 300),
+    ("Polls /stream/{jobId} and collects chunks until the status is COMPLETED, FAILED, CANCELLED, or TIMED_OUT, "
+     "for up to 5 minutes. If the budget expires first, returns the chunks collected so far", 300),
+    ("Waits at most 25 seconds, then returns", 25),
+    ("Run and wait. Timeout is 90000 ms by default", 90),
+    ("Blocks until the job ends (max 2 min). Keeps 10 minutes of logs.", 120),
+    ("Transcribe up to 5 minutes of audio", 0),
+    ("Refreshes tokens that expire within 5 minutes", 0),
+    ("Wait for the job. Results are kept for 30 minutes", 0),
+    ("List pods created in the last 10 minutes", 0),
+    (None, 0),
+])
+def test_the_wait_that_a_description_announces(text, seconds):
+    assert declared_wait(text) == seconds
+
+
+class _Conn:
+    """Answers the tools in ``answers`` when they are waited for; never the others."""
+
+    def __init__(self, answers=()):
+        self.answers, self.sent, self.most, self.client = answers, {}, 0, self
+        self._t0, self.start = 0.0, time.monotonic()
+
+    def build(self, method, params):
+        return {"id": len(self.sent), "tool": params["name"]}
+
+    def send(self, msg):
+        self.sent[msg["id"]] = msg["tool"]
+
+    def wait_response(self, mid, timeout):
+        if self.sent[mid] not in self.answers:
+            time.sleep(timeout)
+            return None
+        return types.SimpleNamespace(kind="response", result={"content": []}, raw="{}", t=self.start)
+
+    def status(self):
+        return types.SimpleNamespace(alive=True)
+
+
+def test_an_announced_wait_is_not_a_hang(monkeypatch):
+    monkeypatch.setattr(runner, "DECLARED_PATIENCE", 0.1)
+    cfg = UpstreamConfig("i", [], "generic", {}, None, [], hang_timeout=0.4)
+    cfg.tool_defs = {"stream": {"description": "Polls for up to 5 minutes"}, "stuck": {"description": "Gets a job"}}
+    calls = runner.call_together(cfg, _Conn(["ok"]), [("stream", {}), ("stuck", {}), ("ok", {})], "success", "control", None)
+    assert [(c.tool, [k for k, _ in c.problems]) for c in calls] == [
+        ("stream", ["declared-wait"]), ("stuck", ["hang"]), ("ok", [])]
+    assert triage([("declared-wait", "stall", "t", "x")], {"t": "read"})[0].verdict == "info"
+    start = time.monotonic()  # alone, it does not make the scenario wait for the hang timeout
+    runner.call_together(cfg, _Conn(), [("stream", {})], "success", "control", None)
+    assert time.monotonic() - start < 0.3
 
 
 def test_a_server_blocked_by_one_call_is_told_from_tools_that_hang():

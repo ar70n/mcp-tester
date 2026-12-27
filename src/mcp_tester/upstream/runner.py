@@ -20,6 +20,8 @@ ordinary arguments is reported once and left out. Properties checked per call:
   the API, so one stuck call keeps the others waiting;
 * ``runtime-crash`` (Workers): ``workerd`` itself died, which no code of the
   project can cause or prevent;
+* ``declared-wait`` (informational): no answer in time, but the description of
+  the tool says that it waits for longer than that;
 * ``slow-answer`` (informational): the answer came shortly after
   ``hang_timeout``, so the tool does have a limit of its own;
 * ``protocol-error``: the API failed but the call came back as a JSON-RPC
@@ -67,6 +69,8 @@ SSRF_HOST = fakeapi.SSRF_TARGET
 CA_IN_CONTAINER = "/mcpt-upstream/ca.pem"
 UNBOUNDED_LIMIT = 1024 * 1024  # bytes of tool output considered "bounded"
 LATE_GRACE = 15.0  # seconds after the hang timeout in which an answer still shows a limit of the tool's own
+DECLARED_PATIENCE = 20.0  # seconds given to a tool that announces a wait longer than the hang timeout
+MAX_HUGE_AT_ONCE = 10  # calls in progress in the scenarios with huge answers
 PAGINATION_LIMIT = 50  # requests to one path in a scenario before pagination counts as unbounded
 IDENT_RE = re.compile(r"(id|ids|slug|ref|name|owner|repo|org|key|handle|domain|branch|tag|sha|path|username)$",
                       re.IGNORECASE)
@@ -416,6 +420,20 @@ def why_dead(conn) -> str:
     return conn.status().describe() + (f": {said[:300]}" if said else "")
 
 
+_WAITS = r"\b(?:wait|poll|block|tak(?:e|es|ing)\b|time[sd]?[ _-]?out|hold|held)"
+_DURATION = r"(\d+(?:\.\d+)?)\s*-?\s*(milliseconds?|ms|seconds?|secs?|s|minutes?|mins?|m)\b(?!\s+of\b)"
+DECLARED_WAIT = re.compile(_WAITS + r"[^.;\n]{0,160}?(?<![\d.])" + _DURATION, re.IGNORECASE)
+
+
+def declared_wait(description: str | None) -> float:
+    """The longest wait, in seconds, that a tool announces ("polls for up to
+    5 minutes"); 0 if it says nothing. A duration counts only after a word
+    about waiting, in the same sentence: "up to 5 minutes of audio" is not one."""
+    unit = {"m": 60.0, "s": 1.0}
+    return max((float(n) * (0.001 if u.lower().startswith(("ms", "milli")) else unit[u[0].lower()])
+                for n, u in DECLARED_WAIT.findall(description or "")), default=0.0)
+
+
 def judge(cfg: UpstreamConfig, conn, tname: str, args: dict, m, dt: float, expect: str, category: str,
           offline: set[str] | None) -> CallResult:
     """The outcome of one call and what is wrong with it."""
@@ -438,6 +456,10 @@ def judge(cfg: UpstreamConfig, conn, tname: str, args: dict, m, dt: float, expec
         else:
             c = CallResult(tname, args, "invalid", dt, m.summary(300), len(raw))
     evaluate(c, raw, expect, category, cfg.secret)
+    declared = declared_wait((cfg.tool_defs.get(tname) or {}).get("description"))
+    if c.outcome == "hang" and declared >= dt:
+        c.problems = [("declared-wait", f"no answer within {dt:.0f}s, but its description says that it waits up to "
+                                        f"{declared:.0f}s: use a longer --hang-timeout to see whether it ends")]
     if m is not None and dt > cfg.hang_timeout:
         c.problems.append(("slow-answer", f"answered after {dt:.0f}s, past the hang timeout of "
                                           f"{cfg.hang_timeout:.0f}s: the tool has a limit of its own"))
@@ -489,6 +511,33 @@ def blocked_calls(calls: list[CallResult], reqs: int, offline: set[str] | None) 
             + (f", also {', '.join(local)}, which need no API" if local else ""))
 
 
+def call_together(cfg: UpstreamConfig, conn, plans: list[tuple[str, dict]], expect: str, category: str,
+                  offline: set[str] | None) -> list[CallResult]:
+    """These calls at the same time."""
+    pending = []
+    for tname, args in plans:
+        msg = conn.build("tools/call", {"name": tname, "arguments": args})
+        conn.send(msg)
+        pending.append((tname, args, msg["id"], time.monotonic()))
+    deadline = time.monotonic() + cfg.hang_timeout
+    late_deadline = deadline + min(LATE_GRACE, cfg.hang_timeout / 2)
+    # Tools that announce a longer wait go last, and get less time: not answering says nothing about them.
+    longest = late_deadline - time.monotonic()
+    waits = {t for t, _ in plans if declared_wait((cfg.tool_defs.get(t) or {}).get("description")) > longest}
+    got = {}
+    for tname, args, mid, t0 in sorted(pending, key=lambda p: p[0] in waits):
+        if tname in waits:
+            m = conn.client.wait_response(mid, max(0.1, min(deadline, t0 + DECLARED_PATIENCE) - time.monotonic()))
+        else:
+            m = conn.client.wait_response(mid, max(0.1, deadline - time.monotonic()))
+            if m is None and conn.status().alive:
+                m = conn.client.wait_response(mid, max(0.1, late_deadline - time.monotonic()))
+        # When it arrived, not when it was read: the waits are one after another.
+        dt = (conn.client._t0 + m.t if m is not None else time.monotonic()) - t0
+        got[mid] = judge(cfg, conn, tname, args, m, dt, expect, category, offline)
+    return [got[mid] for _, _, mid, _ in pending]
+
+
 def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx: int,
                  log=print, offline: set[str] | None = None) -> ScenarioResult:
     category, expect, _ = fakeapi.SCENARIOS[scenario]
@@ -506,24 +555,15 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
         selected, err = server.tools()
         if err:
             problems.append(("harness", f"tools/list: {err}"))
-        pending = []
-        for t in selected:
-            tname = t["name"]
-            if tname in cfg.crashers:  # it would take the others down with it
-                continue
-            args = minimal_args(t.get("inputSchema") or {}, cfg.tool_args.get(tname))
-            msg = conn.build("tools/call", {"name": tname, "arguments": args})
-            conn.send(msg)
-            pending.append((tname, args, msg["id"], time.monotonic()))
-        deadline = time.monotonic() + cfg.hang_timeout
-        late_deadline = deadline + min(LATE_GRACE, cfg.hang_timeout / 2)
-        for tname, args, mid, t0 in pending:
-            m = conn.client.wait_response(mid, max(0.1, deadline - time.monotonic()))
-            if m is None and conn.status().alive:
-                m = conn.client.wait_response(mid, max(0.1, late_deadline - time.monotonic()))
-            # When it arrived, not when it was read: the waits are one after another.
-            dt = (conn.client._t0 + m.t if m is not None else time.monotonic()) - t0
-            calls.append(judge(cfg, conn, tname, args, m, dt, expect, category, offline))
+        # it would take the others down with it
+        plans = [(t["name"], minimal_args(t.get("inputSchema") or {}, cfg.tool_args.get(t["name"])))
+                 for t in selected if t["name"] not in cfg.crashers]
+        # All at once, except for huge answers: a hundred of them together exhaust any server.
+        size = MAX_HUGE_AT_ONCE if category == "size" else len(plans) or 1
+        for i in range(0, len(plans), size):
+            calls += call_together(cfg, conn, plans[i:i + size], expect, category, offline)
+            if not conn.status().alive:
+                break
         alive, _ = conn.liveness(timeout=10)
         status = conn.status().describe()
         if alive:
@@ -533,15 +573,15 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
                 problems.append(blocked)
         elif not conn.status().alive and not (cfg.worker is not None and RUNTIME_FATAL in status):
             status = why_dead(conn)
-            alone = one_by_one(cfg, server, [(tname, args) for tname, args, _, _ in pending], expect, category, offline)
+            alone = one_by_one(cfg, server, plans, expect, category, offline)
             if alone is not None:
                 calls = alone
                 if not any(k == "crash" for c in calls for k, _ in c.problems):
-                    problems.append(("crash", f"only with all the calls at once ({status})"))
+                    problems.append(("crash", f"only with {min(size, len(plans))} calls at once ({status})"))
             else:  # it does not start any more: only the crash itself is known
                 for c in calls:
                     c.problems = [p for p in c.problems if p[0] != "crash"]
-                problems.append(("crash", f"with all the calls at once ({status})"))
+                problems.append(("crash", f"with {min(size, len(plans))} calls at once ({status})"))
         else:
             problems.append(("crash", f"server not answering ping after the calls ({status})"))
     except Exception as e:  # harness problems must not stop the whole run
@@ -650,8 +690,15 @@ def run_all(cfg: UpstreamConfig, out: Path, log=print) -> list[ScenarioResult]:
             audit_calls += run_audit_pass(cfg, api, log=log)
         from .audit import offline_tools
         offline = offline_tools(audit_calls) | {r.tool for r in cfg.reach if not r.reached}
+        start = time.monotonic()
         for i, s in enumerate(names):
             results.append(run_scenario(cfg, api, s, i, log=log, offline=offline))
+            left = len(names) - len(results)
+            if left:
+                spent = time.monotonic() - start
+                log(f"  {len(results)} of {len(names)} scenarios in {spent / 60:.0f} min, about "
+                    f"{spent / len(results) * left / 60:.0f} min left")
+                write(cfg, results, out, audit_calls, unfinished=left)  # what there is if the run is stopped
     finally:
         api.stop()
         shutil.rmtree(work, ignore_errors=True)
@@ -729,12 +776,13 @@ def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> lis
 # ------------------------------------------------------------------ report
 SEVERITY = {"crash": 0, "hang": 1, "secret-leak": 1, "unbounded-pagination": 1, "readonly-write": 1,
             "path-injection": 1, "key-to-arbitrary-host": 1, "direct-fetch": 6,
-            "blocked-server": 1, "runtime-crash": 5, "slow-answer": 7, "key-on-redirect": 2, "key-in-url": 2, "annotation-mismatch": 3,
+            "blocked-server": 1, "runtime-crash": 5, "slow-answer": 7, "declared-wait": 7, "key-on-redirect": 2, "key-in-url": 2, "annotation-mismatch": 3,
             "spec-mismatch": 3, "unknown-endpoint": 7, "internals": 3,
             "protocol-error": 4, "silent-failure": 5, "unbounded": 5, "invalid": 2, "harness": 9}
 
 
-def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_calls: list | None = None) -> None:
+def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_calls: list | None = None,
+          unfinished: int = 0) -> None:
     from ..report.writers import redact
     from .reach import markdown as reach_markdown
     from .triage import classify_tools, markdown, triage
@@ -757,6 +805,7 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_c
     (out / "upstream.json").write_text(redact(text), "utf-8")
     tools = sorted({c.tool for r in results for c in r.calls})
     lines = [f"# Fault injection at the API boundary: `{cfg.worker.directory.name if cfg.worker else cfg.image}`", "",
+             *([f"**Unfinished run: {unfinished} scenarios are missing.**", ""] if unfinished else []),
              f"- command: `{cfg.worker.describe() if cfg.worker else shlex_join(cfg.command)}`", f"- profile: `{cfg.profile}`; impersonated hosts: "
              f"{', '.join(cfg.hosts) or '-'}; base URL env: {cfg.base_url_env or '-'}"
              + (f"; OpenAPI: `{cfg.openapi_source}` ({len(cfg.openapi_routes or [])} operations)"

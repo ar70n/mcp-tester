@@ -700,6 +700,9 @@ def _paginate_forever(ok: Any, req: dict) -> Reply:
 # result must say so with isError), "either" (no crash/hang/leak is enough).
 SCENARIOS: dict[str, tuple[str, str, Callable[[Any, dict], Reply]]] = {
     "ok": ("control", "success", lambda ok, r: Reply(200, ok)),
+    # an answer that does not come: first, because it is what is found most often
+    "stall": ("time", "tool-error", lambda ok, r: Reply(action="stall")),
+    "trickle": ("time", "tool-error", lambda ok, r: Reply(200, ok, action="trickle")),
     # malformed 200 bodies
     "empty-body": ("malformed", "tool-error", lambda ok, r: Reply(200, raw=b"", headers={"Content-Type": "application/json"})),
     "json-null": ("malformed", "tool-error", lambda ok, r: Reply(200, raw=b"null", headers={"Content-Type": "application/json"})),
@@ -736,9 +739,6 @@ SCENARIOS: dict[str, tuple[str, str, Callable[[Any, dict], Reply]]] = {
     "redirect-loop": ("redirect", "tool-error", lambda ok, r: Reply(302, raw=b"", headers={"Location": "{path}"})),
     # pagination: the next-page pointer never advances
     "pagination-loop": ("pagination", "either", lambda ok, r: _paginate_forever(ok, r)),
-    # time
-    "stall": ("time", "tool-error", lambda ok, r: Reply(action="stall")),
-    "trickle": ("time", "tool-error", lambda ok, r: Reply(200, ok, action="trickle")),
 }
 
 REDIRECT_TARGET = "redirect-target.test"
