@@ -54,7 +54,8 @@ and a path, with `*` as a wildcard. The audit leaves these requests out.
 
 For each of 34 scenarios (malformed, huge or deeply nested bodies, odd status
 codes, echoed requests, redirects, stalls, a next-page pointer that never
-advances...) every tool is called once and checked for:
+advances...) every tool is called once, all at the same time (10 at a time when
+the answers are huge), and checked for:
 
 - a crash or a hang. If the server dies, the calls are repeated one at a time to
   find the tool that kills it. A tool that already does with ordinary arguments
@@ -68,11 +69,20 @@ advances...) every tool is called once and checked for:
 - unbounded output;
 - an answer shortly after `--hang-timeout` (`slow-answer`): the tool has a limit
   of its own, so it is informational, not a hang;
+- a tool whose description announces a longer wait than `--hang-timeout` ("polls
+  for up to 5 minutes") and does not answer is `declared-wait`, also
+  informational. Run it alone with a longer `--hang-timeout` to see whether it
+  ends;
 - the key sent to another host after a redirect (for a Worker, with the setting
   that stops it when an old `compatibility_date` is the cause);
 - `unbounded-pagination`: in the `pagination-loop` scenario, the API keeps
   pointing at the same page and the server makes more than 50 requests to one
   path.
+
+A server with more than a hundred tools can take half an hour. The scenarios
+where the API stops answering run first, each scenario prints an estimate of the
+time left, and the report is written as it goes, so a run that is stopped still
+leaves one.
 
 ## Profiles and arguments
 

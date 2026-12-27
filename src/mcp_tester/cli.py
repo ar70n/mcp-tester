@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
 from pathlib import Path
 
@@ -429,6 +430,7 @@ def cmd_upstream(a) -> int:
                          http_port=a.http_port, http_path=a.path, headers=headers,
                          openapi_routes=openapi_routes, openapi_source=a.openapi,
                          healthy=list(a.healthy_path), fixed=list(a.fixed_response), audit=not a.no_audit, openapi_ops=openapi_ops, read_only=a.read_only)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # e.g. `timeout`: the containers must not stay behind
     try:
         results = run_all(cfg, Path(a.out))
     finally:

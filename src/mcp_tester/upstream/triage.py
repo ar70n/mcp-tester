@@ -91,7 +91,7 @@ IMPACT: dict[str, int] = {
     "runtime-crash": LOW,  # production runs Cloudflare's current runtime, not the version the project pins
 }
 # Not violations of the server: listed in the report, never scored.
-INFORMATIONAL = {"harness", "slow-answer", "unknown-endpoint", "direct-fetch"}
+INFORMATIONAL = {"harness", "slow-answer", "declared-wait", "unknown-endpoint", "direct-fetch"}
 
 WRITE_WORDS = {"create", "add", "insert", "update", "edit", "modify", "patch", "set", "put", "upsert", "replace",
                "delete", "remove", "destroy", "drop", "clear", "purge", "send", "resend", "post", "publish", "reply",
@@ -193,6 +193,8 @@ def advice(kind: str, scenarios: list[str], access: str) -> str:
                 "with the latest wrangler. The calls lost with it are not judged")
     if kind == "blocked-server":
         return "look for a pool of one worker, a lock or a shared request; a timeout on the API call limits the damage"
+    if kind == "declared-wait":
+        return "raise --hang-timeout above the announced wait to see whether it ends"
     if kind == "slow-answer":
         return "not a hang: raise --hang-timeout above the tool's own limit"
     if kind == "secret-leak" and set(scenarios) == {"400-echo-headers"}:
