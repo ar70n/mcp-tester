@@ -383,8 +383,17 @@ def cmd_summarize(a) -> int:
     return 0
 
 
+def _canary(prefix: str, length: int | None) -> str:
+    """A made-up API key: ``length`` characters after the prefix."""
+    import secrets
+    if length is None:
+        return prefix + "MCPTCANARY" + secrets.token_hex(12)
+    if length < 16:
+        raise SystemExit("--secret-length: at least 16, or the key could be mistaken for other text")
+    return prefix + "mcpt" + secrets.token_hex(length)[: length - 4]
+
+
 def cmd_upstream(a) -> int:
-    import secrets as _secrets
     import shlex
 
     from .transport.docker import cleanup_run
@@ -404,7 +413,7 @@ def cmd_upstream(a) -> int:
     env = dict(a.env)
     secret = None
     if a.secret_env:
-        secret = a.secret_prefix + "MCPTCANARY" + _secrets.token_hex(12)
+        secret = _canary(a.secret_prefix, a.secret_length)
         env[a.secret_env] = secret
     tool_args = json.loads(Path(a.tool_args).read_text("utf-8")) if a.tool_args else {}
     headers = {}
@@ -414,7 +423,7 @@ def cmd_upstream(a) -> int:
             raise SystemExit(f"--header expects 'NAME: VALUE', got {h!r}")
         headers[hname.strip()] = value.strip()
     if secret is None and any("{secret}" in v for v in headers.values()):
-        secret = a.secret_prefix + "MCPTCANARY" + _secrets.token_hex(12)
+        secret = _canary(a.secret_prefix, a.secret_length)
     profile, openapi_routes, openapi_ops = a.profile, None, None
     if a.openapi:
         from .upstream.audit import operations
@@ -438,6 +447,10 @@ def cmd_upstream(a) -> int:
     n = sum(len(c.problems) for r in results for c in r.calls) + sum(len(r.problems) for r in results)
     by = {v: sum(g.count for g in cfg.triage if g.verdict == v) for v in ("report", "check", "theoretical")}
     n += cfg.audit_problems
+    if cfg.not_started:
+        print(f"NOTHING TESTED: {cfg.not_started}\n"
+              f"report: {Path(a.out) / 'upstream.md'}")
+        return 2
     untested = sum(r.untested for r in cfg.reach)
     if untested:
         print(f"not tested: {untested} of {len(cfg.reach)} tools never called the API (see the report)")
@@ -517,6 +530,8 @@ def main(argv: list[str] | None = None) -> int:
                     "put there and must never come back")
     up.add_argument("--secret-prefix", default="", help="prefix for the canary (e.g. tvly-) so that it looks "
                     "like a real key")
+    up.add_argument("--secret-length", type=int, metavar="N", help="characters of the canary after the prefix "
+                    "(default 34), for servers that check the length of the key")
     up.add_argument("--env", action="append", type=_kv, default=[], metavar="KEY=VALUE")
     up.add_argument("--scenario", action="append", metavar="NAME", help="only these scenarios (repeatable)")
     up.add_argument("--healthy-path", action="append", default=[], metavar="GLOB",
@@ -526,10 +541,13 @@ def main(argv: list[str] | None = None) -> int:
                          "only that host: 'auth.example.com/*'")
     up.add_argument("--fixed-response", action="append", type=_kv, default=[], metavar="GLOB=BODY",
                     help="like --healthy-path, but with this answer (repeatable), for a login or licence check that "
-                         "expects a given body, e.g. 'auth.example.com/check={\"allowed\": true}'")
-    up.add_argument("--tool", action="append", metavar="NAME", help="only these tools (repeatable)")
+                         "expects a given body, e.g. 'auth.example.com/check={\"allowed\": true}'. GLOB~TEXT is only for the "
+                         "requests with TEXT in their body: '/graphql~viewer={\"data\": ...}'")
+    up.add_argument("--tool", action="append", metavar="NAME", help="only these tools, or operations of a tool "
+                    "(tool:operation) (repeatable)")
     up.add_argument("--exclude-tool", action="append", default=[], metavar="NAME")
-    up.add_argument("--tool-args", metavar="FILE", help='JSON {"tool": {"arg": value}} overriding minimal args')
+    up.add_argument("--tool-args", metavar="FILE", help='JSON {"tool": {"arg": value}} overriding minimal args; '
+                    '"tool:operation" for one operation')
     up.add_argument("--hang-timeout", type=float, default=90.0, help="seconds before a call counts as hung "
                     "(default 90)")
     up.add_argument("--docker-memory", help="default 1g; 3g with --worker")

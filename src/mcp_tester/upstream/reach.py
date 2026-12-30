@@ -27,6 +27,7 @@ from typing import Any, Callable, Iterator
 
 from .fakeapi import is_healthy
 from .openapi import example_for
+from .variants import call_name
 
 MAX_CANDIDATES = 10
 
@@ -131,6 +132,8 @@ class Reach:
     answer: str = ""
     crash: str = ""  # how the server died, if some arguments killed it
     crash_args: dict = field(default_factory=dict)
+    control_fails: str = ""  # it reached the API, and its normal answer gave this error
+    shared: bool = False  # it only calls the API when no other tool fetched the same before
 
     @property
     def no_route(self) -> bool:
@@ -157,7 +160,8 @@ class Reach:
 
     def to_dict(self) -> dict:
         return {"tool": self.tool, "reached": self.reached, "args": self.args, "tried": self.tried,
-                "outcome": self.outcome, "answer": self.answer[:300], "crash": self.crash}
+                "outcome": self.outcome, "answer": self.answer[:300], "crash": self.crash,
+                "control_fails": self.control_fails[:300]}
 
 
 def find_arguments(server, api, tools: list[dict], tool_args: dict[str, dict], timeout: float, minimal_args: Callable,
@@ -179,15 +183,16 @@ def find_arguments(server, api, tools: list[dict], tool_args: dict[str, dict], t
         found = None
         outcome = answer = ""
         most = 0
+        control_fails = ""
         crash, crash_args = "", {}
         for n, args in enumerate(plans, 1):
             conn = server.conn
-            msg = conn.build("tools/call", {"name": name, "arguments": args})
+            msg = conn.build("tools/call", {"name": call_name(t, name), "arguments": args})
             conn.send(msg)
             m = conn.client.wait_response(msg["id"], timeout)
             time.sleep(settle)  # requests sent after the answer
             reqs = api.requests()
-            sent = [r for r in reqs[seen:] if not is_healthy(r["path"], healthy, r.get("host", ""))]
+            sent = [r for r in reqs[seen:] if not is_healthy(r["path"], healthy, r.get("host", ""), r.get("body", ""))]
             seen = len(reqs)
             got, text = _outcome(m, conn)
             size = len(json.dumps(args))
@@ -204,13 +209,14 @@ def find_arguments(server, api, tools: list[dict], tool_args: dict[str, dict], t
                 break
             if sent:
                 found = args
+                control_fails = text if got in ("tool-error", "rpc-error") else ""
                 break
             if m is None:  # hung or dead without the API: more arguments will not tell
                 break
         if crash and found is None:
             outcome, answer = "crash", crash
         out.append(Reach(name, found is not None, found if found is not None else first, n, outcome, answer,
-                         crash, crash_args))
+                         crash, crash_args, control_fails))
     better = [r.tool for r in out if r.reached and r.tried > 1]
     untested = [r.tool for r in out if r.untested]
     log(f"[arguments] {sum(r.reached for r in out)} of {len(tools)} tools reach the API"
@@ -218,6 +224,39 @@ def find_arguments(server, api, tools: list[dict], tool_args: dict[str, dict], t
         + (f"; CRASH: {', '.join(r.tool for r in out if r.crash)}" if any(r.crash for r in out) else "")
         + (f"; NOT TESTED: {', '.join(untested)}" if untested else ""))
     return out
+
+
+MAX_FRESH = 10
+
+
+def check_shared(out: list[Reach], tools: list[dict], fresh: Callable, api, timeout: float, healthy: list[str],
+                 settle: float = 0.3, log=print) -> None:
+    """A tool that answers without calling the API may only use what another
+    tool fetched before it (a catalogue, a schema). Call each of those first in
+    a server of its own: ``fresh`` starts one, or returns None."""
+    schemas = {t["name"]: t for t in tools}
+    shared = []
+    for r in [r for r in out if not r.reached and r.outcome == "result" and not r.no_route][:MAX_FRESH]:
+        server = fresh()
+        if server is None:
+            break
+        try:
+            time.sleep(settle)
+            seen = len(api.requests())
+            conn = server.conn
+            msg = conn.build("tools/call", {"name": call_name(schemas[r.tool], r.tool), "arguments": r.args})
+            conn.send(msg)
+            conn.client.wait_response(msg["id"], timeout)
+            time.sleep(settle)
+            r.shared = any(not is_healthy(q["path"], healthy, q.get("host", ""), q.get("body", ""))
+                           for q in api.requests()[seen:])
+        finally:
+            server.stop()
+        if r.shared:
+            r.reached = True
+            shared.append(r.tool)
+    if shared:
+        log(f"[arguments] {len(shared)} more call it when they go first, and share the answer: {', '.join(shared)}")
 
 
 def _outcome(m, conn) -> tuple[str, str]:
@@ -247,6 +286,16 @@ def markdown(found: list[Reach]) -> list[str]:
     if local:
         lines += [f"Tools that answered without calling the API, so no fault reached them either: "
                   f"{', '.join(f'`{r.tool}`' for r in local)}.", ""]
+    weak = [r for r in found if r.reached and r.control_fails]
+    if weak:
+        lines += ["## Half tested", "",
+                  f"{len(weak)} of {len(found)} tools fail even with the API's normal answer (scenario `ok`), so what they do "
+                  f"with a wrong one says little. The fake answer probably lacks something: give the shape of the real "
+                  f"one with `--openapi`, `--profile` or `--fixed-response`, or real arguments with `--tool-args`.", "",
+                  "| tool | its answer |", "|---|---|"]
+        lines += [f"| `{r.tool}` | " + " ".join(r.control_fails.split())[:160].replace("|", "\\|").replace("`", "'") + " |"
+                  for r in weak]
+        lines.append("")
     if better:
         lines += [f"Tools called with values from their descriptions, since minimal arguments did not reach the API: "
                   f"{', '.join(f'`{r.tool}`' for r in better)}.", ""]

@@ -35,7 +35,17 @@ that reaches the API.
 
 The tools that still do not are listed at the top of the report, under **Not
 tested**, with what they answered. Give those real arguments with `--tool-args`,
-or the missing API host with `--host`.
+or the missing API host with `--host`. The ones under **Half tested** do call it,
+but fail even with its normal answer: they need a more realistic one.
+
+### One tool with many operations
+
+Some tools are a menu: an `operation` argument, or an `anyOf` with one schema per
+operation. Each operation is tested as if it were a tool, and the report calls it
+`tool:operation` (`projects:get-project`). Those names also work in `--tool`,
+`--exclude-tool` and `--tool-args`.
+
+### Servers that check the key first
 
 Some servers check a login or a licence before every call, often on another
 host. The fault must not stop there, and the check may expect a given answer:
@@ -50,10 +60,22 @@ mcp-tester upstream ... --host api.vendor.com --host auth.vendor.com \
 `--fixed-response` gives the body you write. Both take a path (`/me`) or a host
 and a path, with `*` as a wildcard. The audit leaves these requests out.
 
+In a GraphQL API every request has the same path. `PATH~TEXT` is only for the
+requests with that text in their body:
+
+```sh
+mcp-tester upstream ... --secret-prefix local- --secret-length 40 \
+  --fixed-response 'api.vendor.com/graphql~viewer={"data": {"viewer": {"id": "1"}}}'
+```
+
+`--secret-prefix` and `--secret-length` give the canary key the format that the
+server expects. If the server does not start with the normal answers, the report
+says **Nothing was tested** and why, and the command exits with status 2.
+
 ## What it checks
 
-For each of 34 scenarios (malformed, huge or deeply nested bodies, odd status
-codes, echoed requests, redirects, stalls, a next-page pointer that never
+For each of 35 scenarios (malformed, huge or deeply nested bodies, odd status
+codes, errors with status 200, echoed requests, redirects, stalls, a next-page pointer that never
 advances...) every tool is called once, all at the same time (10 at a time when
 the answers are huge), and checked for:
 
@@ -65,7 +87,7 @@ the answers are huge), and checked for:
 - a JSON-RPC error where the spec expects a tool error (`isError: true`);
 - stack traces in the output;
 - the API key (a random canary) coming back;
-- failures reported as success;
+- wrong data (see below) and failures reported as success;
 - unbounded output;
 - an answer shortly after `--hang-timeout` (`slow-answer`): the tool has a limit
   of its own, so it is informational, not a hang;
@@ -83,6 +105,22 @@ A server with more than a hundred tools can take half an hour. The scenarios
 where the API stops answering run first, each scenario prints an estimate of the
 time left, and the report is written as it goes, so a run that is stopped still
 leaves one.
+
+### Wrong data
+
+An error is a nuisance, but a wrong answer is believed. These are the violations
+to look at first:
+
+| Violation | What the model is told |
+|---|---|
+| `hidden-failure` | The API failed, and the answer is "no results" or "done", with nothing about the failure. |
+| `misleading-error` | "Project not found", when the API said that the key is wrong, or that it is out of service. |
+| `truncated-list` | The first page of a list as if it was all: the tool does not ask for the next one, and its answer does not tell that there is more. |
+| `silent-failure` | The text does tell the failure, but without `isError: true`. |
+
+The pages are tested in the audit, one tool at a time, and also with a second
+page that fails. It needs an API whose answers have a pointer to the next page:
+use `--openapi` or a `--profile`, because the `generic` one has none.
 
 ## Profiles and arguments
 

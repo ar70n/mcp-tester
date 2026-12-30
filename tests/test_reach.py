@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from mcp_tester.upstream.audit import INJECT, SSRF_URL, injected_args, ssrf_args
-from mcp_tester.upstream.reach import Reach, candidates, described_value, envelope, find_arguments, markdown
+from mcp_tester.upstream.reach import Reach, candidates, check_shared, described_value, envelope, find_arguments, markdown
 from mcp_tester.upstream.runner import minimal_args
 
 SLUG = {"type": "string", "description": 'The project slug from the list tool (e.g., "gh/organization/project").'}
@@ -137,3 +137,20 @@ def test_arguments_that_kill_the_server_are_reported_and_others_tried():
     r = _find(always)
     assert r.untested and r.outcome == "crash" and len(always.calls) == 2 and always.restarts == 2
     assert "left out" in r.note()
+
+
+def test_a_tool_that_uses_what_another_one_fetched_is_not_offline():
+    """Alone in a new server, it does call the API."""
+    requests: list[dict] = []
+    calls = {"schema": [{"path": "/api-json", "host": "api.test"}], "local": []}
+
+    def fresh():
+        client = SimpleNamespace(wait_response=lambda *_: None)
+        conn = SimpleNamespace(client=client, build=lambda _, params: {"id": 1, **params},
+                               send=lambda msg: requests.extend(calls[msg["name"]]))
+        return SimpleNamespace(conn=conn, stop=lambda: None)
+    out = [Reach("schema", False, {}, 1, "result", "x"), Reach("local", False, {}, 1, "result", "x"),
+           Reach("rejects", False, {}, 1, "tool-error", "bad arguments")]
+    check_shared(out, [{"name": r.tool} for r in out], fresh, SimpleNamespace(requests=lambda: requests), 1.0, [], 0,
+                 log=lambda *_: None)
+    assert [(r.reached, r.shared) for r in out] == [(True, True), (False, False), (False, False)]

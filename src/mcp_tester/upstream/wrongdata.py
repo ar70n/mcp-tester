@@ -1,0 +1,81 @@
+"""Answers that make the model believe something false.
+
+An API failure that the answer hides is worse than one that it reports badly:
+the user is told "no results" when the API was down, or "done" when nothing
+was done. These rules only read the text of the answer:
+
+* ``hidden-failure``: a normal result, with nothing in it about the failure;
+* ``misleading-error``: an error that says "not found" when the API said
+  something else (no permission, too many requests, out of service);
+* ``truncated-list``: the first page of a longer list, with nothing that
+  tells that there is more.
+"""
+
+from __future__ import annotations
+
+import re
+
+# Failures of the API that a tool cannot mistake for an answer (malformed
+# bodies are left out: an empty list may be a correct reading of ``[]``).
+REAL_FAILURES = {"status", "echo", "transport", "time"}
+# The API itself says that the thing does not exist, or that the arguments are wrong.
+ABOUT_THE_REQUEST = {"400-json", "404-html", "422-echo-input", "400-echo-headers"}
+
+EMPTY = re.compile(
+    r"""\b(no|0|zero)\b[^.\n]{0,60}?\b(found|match(es|ed|ing)?|results?|available|exists?|yet|named)\b
+      | \bnot\s+(be\s+)?found\b | \bdoes(n't|\s+not)\s+exist\b | \b(could\s*n[o']t|cannot|can't|unable\s+to)\s+find\b
+      | "?\w+"?:\s*\[\s*\]""", re.IGNORECASE | re.VERBOSE)
+NOTHING = re.compile(r"\s*(\[\s*\]|\{\s*\}|null|undefined|None)?\s*")
+FAILURE = re.compile(
+    r"""error|fail|invalid|exception|unauthori[sz]ed|forbidden|denied|unavailable|unexpected|timed?[ -]?out|abort
+      | rate.?limit|too\s+many|problem|wrong|went\s+down|malformed|refused|expired|missing|unreachable|interrupted
+      | \b(could|did|was|is|were|are|can|has|have)\s*n[o']t\b | \bunable\b | \bcannot\b | \bcan't\b | \btry\s+again
+      | \b[45]\d\d\b | "(success|ok)":\s*false""", re.IGNORECASE | re.VERBOSE)
+CAUSE = re.compile(
+    r"""\b(4(?!04)\d\d|5\d\d)\b|unauthori[sz]ed|forbidden|denied|permission|api.?key|token|credential|authenticat
+      | rate.?limit|too\s+many|server\s+error|unavailable|gateway|timed?[ -]?out|network|connect|fetch\s+failed|socket
+      | abort|closed|terminated|reset|refused|reach|request\s+(failed|error)|http\s+error|EOF|protocol|decod|premature
+      | internal\s+error|try\s+again""", re.IGNORECASE | re.VERBOSE)
+MORE = re.compile(
+    r"""more|next|cursor|page|offset|truncat|total|limit|showing|first\s+\d+|incomplete|partial|remaining|starting_after
+      | \bafter\b""", re.IGNORECASE | re.VERBOSE)
+
+
+def looks_empty(text: str) -> bool:
+    """It says that there is nothing, or that the thing does not exist."""
+    return bool(NOTHING.fullmatch(text) or EMPTY.search(text))
+
+
+def says_failure(text: str) -> bool:
+    """Something in it tells that the call did not work ("no results" does not)."""
+    return bool(FAILURE.search(EMPTY.sub(" ", text)))
+
+
+def failure_as_result(text: str, category: str, scenario: str) -> tuple[str, str]:
+    """The problem of a normal result when the API failed."""
+    honest = says_failure(text) or (scenario in ABOUT_THE_REQUEST and looks_empty(text) and not NOTHING.fullmatch(text))
+    if honest or category not in REAL_FAILURES:
+        return "silent-failure", f"API failure reported as success: {text[:200]!r}"
+    how = "as if there was nothing" if looks_empty(text) else "with nothing about it"
+    return "hidden-failure", f"API failure answered as a normal result, {how}: {text[:200]!r}"
+
+
+def misleading_error(text: str, category: str, scenario: str) -> tuple[str, str] | None:
+    """The problem of a tool error that gives a wrong reason."""
+    if category not in REAL_FAILURES or scenario in ABOUT_THE_REQUEST:
+        return None
+    if not looks_empty(text) or NOTHING.fullmatch(text) or CAUSE.search(EMPTY.sub(" ", text)):
+        return None
+    return "misleading-error", f"the API failed, but the error says that something does not exist: {text[:200]!r}"
+
+
+def page_problem(text: str, asked_page_2: bool, page_2_failed: bool) -> tuple[str, str] | None:
+    """The problem of a list whose first page had a pointer to the next one."""
+    if page_2_failed:
+        if says_failure(text) or MORE.search(text):
+            return None
+        return "hidden-failure", f"the second page failed, and the first one is given as if it was all: {text[:200]!r}"
+    if asked_page_2 or MORE.search(text):
+        return None
+    return "truncated-list", ("the API said that there is another page: the tool did not ask for it, and its answer "
+                              f"does not tell: {text[:200]!r}")
