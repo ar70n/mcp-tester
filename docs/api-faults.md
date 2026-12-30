@@ -35,7 +35,17 @@ that reaches the API.
 
 The tools that still do not are listed at the top of the report, under **Not
 tested**, with what they answered. Give those real arguments with `--tool-args`,
-or the missing API host with `--host`.
+or the missing API host with `--host`. The ones under **Half tested** do call it,
+but fail even with its normal answer: they need a more realistic one.
+
+### One tool with many operations
+
+Some tools are a menu: an `operation` argument, or an `anyOf` with one schema per
+operation. Each operation is tested as if it were a tool, and the report calls it
+`tool:operation` (`projects:get-project`). Those names also work in `--tool`,
+`--exclude-tool` and `--tool-args`.
+
+### Servers that check the key first
 
 Some servers check a login or a licence before every call, often on another
 host. The fault must not stop there, and the check may expect a given answer:
@@ -49,6 +59,18 @@ mcp-tester upstream ... --host api.vendor.com --host auth.vendor.com \
 `--healthy-path` keeps the normal answer of the profile in every scenario, and
 `--fixed-response` gives the body you write. Both take a path (`/me`) or a host
 and a path, with `*` as a wildcard. The audit leaves these requests out.
+
+In a GraphQL API every request has the same path. `PATH~TEXT` is only for the
+requests with that text in their body:
+
+```sh
+mcp-tester upstream ... --secret-prefix local- --secret-length 40 \
+  --fixed-response 'api.vendor.com/graphql~viewer={"data": {"viewer": {"id": "1"}}}'
+```
+
+`--secret-prefix` and `--secret-length` give the canary key the format that the
+server expects. If the server does not start with the normal answers, the report
+says **Nothing was tested** and why, and the command exits with status 2.
 
 ## What it checks
 

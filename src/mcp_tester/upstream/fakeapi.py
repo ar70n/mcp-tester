@@ -775,18 +775,25 @@ class State:
 STATE = State()
 
 
-def is_healthy(path: str, patterns: list[str], host: str = "") -> bool:
+def is_healthy(path: str, patterns: list[str], host: str = "", sent: str = "") -> bool:
     """Paths (globs, query string aside) that no scenario breaks, e.g. the
     endpoint a server asks who the caller is before it serves any request.
     A pattern that starts with a host name (``auth.example.com/*``) is only
-    for that host."""
+    for that host, and one that ends in ``~text`` only for the requests with
+    that text in the body (``/graphql~viewer``)."""
     path, host = path.split("?")[0], host.split(":")[0]
-    return any(fnmatch.fnmatchcase(path if p.startswith(("/", "*")) else host + path, p) for p in patterns)
+    for p in patterns:
+        glob, sep, text = p.rpartition("~")
+        if not sep or "/" in text:
+            glob, text = p, ""
+        if text in sent and fnmatch.fnmatchcase(path if glob.startswith(("/", "*")) else host + path, glob):
+            return True
+    return False
 
 
-def fixed_answer(path: str, host: str, fixed: list[list[str]]) -> RawBody | None:
+def fixed_answer(path: str, host: str, fixed: list[list[str]], sent: str = "") -> RawBody | None:
     for pattern, body in fixed:
-        if is_healthy(path, [pattern], host):
+        if is_healthy(path, [pattern], host, sent):
             try:
                 json.loads(body)
             except ValueError:
@@ -826,7 +833,7 @@ class DataHandler(BaseHTTPRequestHandler):
         host = self.headers.get("Host", "")
         with STATE.lock:
             scenario, profile, release = STATE.scenario, STATE.profile, STATE.release
-            healthy, fixed = STATE.healthy, fixed_answer(self.path, host, STATE.fixed)
+            healthy, fixed = STATE.healthy, fixed_answer(self.path, host, STATE.fixed, body.decode("utf-8", "replace"))
             req = {"t": time.time(), "method": self.command, "path": self.path, "host": host,
                    "scheme": self.scheme, "headers": dict(self.headers.items()),
                    "body": body[:MAX_LOGGED_BODY].decode("utf-8", "replace"),
@@ -844,7 +851,7 @@ class DataHandler(BaseHTTPRequestHandler):
             reply = Reply(200, ok)  # the redirect landed: answer normally
         elif fixed is not None:
             reply = Reply(200, fixed)
-        elif (stable and stable(self.command, self.path)) or is_healthy(self.path, healthy, host):
+        elif (stable and stable(self.command, self.path)) or is_healthy(self.path, healthy, host, req["body"]):
             reply = Reply(200, ok)
         else:
             reply = SCENARIOS[scenario][2](ok, {**req, "body": body})

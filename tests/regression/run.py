@@ -89,9 +89,11 @@ def findings(report: dict, mode: str) -> set[tuple[str, ...]]:
         return {(g["check_id"], era, g["severity"], g["pattern"]) for g in report["root_causes"]
                 for era in g["eras"] or ["-"]}
     out = {(p["kind"], s["scenario"], "*") for s in report["scenarios"] for p in s["problems"]}
-    out |= {(p["kind"], s["scenario"], c["tool"]) for s in report["scenarios"] for c in s["calls"]
+    # An older tester does not tell the operations of a tool apart (tool:operation).
+    out |= {(p["kind"], s["scenario"], c["tool"].split(":")[0]) for s in report["scenarios"] for c in s["calls"]
             for p in c["problems"]}
-    return out | {(p["kind"], f"audit/{c['round']}", c["tool"]) for c in report["audit"] for p in c["problems"]}
+    return out | {(p["kind"], f"audit/{c['round']}", c["tool"].split(":")[0]) for c in report["audit"]
+                  for p in c["problems"]}
 
 
 def started(report: dict, mode: str) -> bool:

@@ -115,8 +115,12 @@ def words(text: str) -> list[str]:
 
 
 def _by_words(text: str) -> str | None:
-    """The first verb decides: ``get-send-status`` reads, ``send-test`` writes."""
-    for w in words(text):
+    """The first verb decides: ``get-send-status`` reads, ``send-test`` writes.
+    In ``projects-updater:get-project`` that of the operation goes first."""
+    tool, sep, operation = text.partition(":")
+    if sep and (access := _by_words(operation)):
+        return access
+    for w in words(tool):
         if w in WRITE_WORDS:
             return "write"
         if w in READ_WORDS:

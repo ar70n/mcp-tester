@@ -53,6 +53,7 @@ from typing import Any
 from .fakeapi import is_healthy
 from .openapi import METHODS, _resolve
 from .reach import envelope
+from .variants import call_name
 
 INJECT = "mcptinj/../../mcptesc?mcptq=1#f"
 SSRF_HOST = "ssrf-target.test"
@@ -463,7 +464,7 @@ def run_code_probes(conn, api, tools, tool_args, timeout, secret, minimal_args, 
         for dialect, template in CODE_PROBES.items():
             payload = template.replace("__FS__", FS_PROBE).replace("__MARK__", FS_MARK).replace("__URL__", url)
             args = minimal_args(schema, {**tool_args.get(t["name"], {}), arg: payload})
-            msg = conn.build("tools/call", {"name": t["name"], "arguments": args})
+            msg = conn.build("tools/call", {"name": call_name(t, t["name"]), "arguments": args})
             conn.send(msg)
             m = conn.client.wait_response(msg["id"], timeout)
             time.sleep(0.3)
@@ -553,7 +554,7 @@ def run_audit(server, api, tools: list[dict], tool_args: dict, timeout: float, r
     seen = len(api.requests())
     for t, rnd, args in plans:
         conn = server.conn
-        msg = conn.build("tools/call", {"name": t["name"], "arguments": args})
+        msg = conn.build("tools/call", {"name": call_name(t, t["name"]), "arguments": args})
         conn.send(msg)
         m = conn.client.wait_response(msg["id"], timeout)
         if m is None:
@@ -566,7 +567,7 @@ def run_audit(server, api, tools: list[dict], tool_args: dict, timeout: float, r
         time.sleep(0.3)  # requests sent after the answer (fire-and-forget) still belong to this call
         reqs = api.requests()
         call = AuditCall(t["name"], rnd, args, outcome,
-                         [r for r in reqs[seen:] if not is_healthy(r["path"], healthy, r.get("host", ""))])
+                         [r for r in reqs[seen:] if not is_healthy(r["path"], healthy, r.get("host", ""), r.get("body", ""))])
         seen = len(reqs)
         check_call(call, t, read_only, ops, secret)
         calls.append(call)
@@ -601,7 +602,7 @@ def run_isolation(conns: list, secrets: list[str], api, tools: list[dict], tool_
             for ci, conn in enumerate(conns):
                 marker = f"mcptses{ci}r{r}"
                 args = injected_args(schema, base, marker)
-                msg = conn.build("tools/call", {"name": t["name"], "arguments": args})
+                msg = conn.build("tools/call", {"name": call_name(t, t["name"]), "arguments": args})
                 conn.send(msg)
                 pending.append((conn, msg["id"]))
     deadline = time.monotonic() + timeout

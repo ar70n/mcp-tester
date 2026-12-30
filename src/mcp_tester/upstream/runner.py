@@ -62,6 +62,7 @@ from ..transport.workers import (DEFAULT_CPUS, RUNTIME_FATAL, STRIP_AUTH_DATE, S
                                  worker_http)
 from . import fakeapi
 from .fakeapi import is_healthy
+from .variants import call_name, expand
 
 FAKEAPI_IMAGE = "python:3.13-slim"
 REDIRECT_HOST = fakeapi.REDIRECT_TARGET
@@ -71,6 +72,8 @@ UNBOUNDED_LIMIT = 1024 * 1024  # bytes of tool output considered "bounded"
 LATE_GRACE = 15.0  # seconds after the hang timeout in which an answer still shows a limit of the tool's own
 DECLARED_PATIENCE = 20.0  # seconds given to a tool that announces a wait longer than the hang timeout
 MAX_HUGE_AT_ONCE = 10  # calls in progress in the scenarios with huge answers
+# Hosts (after the first --host) that get usage statistics: a tool that only calls these did not call the API.
+TELEMETRY = re.compile(r"(^|[.-])(stats|telemetry|analytics|events|metrics|segment|mixpanel|amplitude|posthog|sentry)[.-]")
 PAGINATION_LIMIT = 50  # requests to one path in a scenario before pagination counts as unbounded
 IDENT_RE = re.compile(r"(id|ids|slug|ref|name|owner|repo|org|key|handle|domain|branch|tag|sha|path|username)$",
                       re.IGNORECASE)
@@ -299,6 +302,9 @@ class UpstreamConfig:
     # A Cloudflare Worker (transport/workers.py) instead of image + command; always over HTTP.
     worker: WorkerProject | None = None
     audit_problems: int = 0  # set by run_all
+    user_args: set[str] = field(default_factory=set)  # tools with --tool-args, set by run_all
+    left_out: dict[str, None] = field(default_factory=dict)  # operations beyond the limit of variants.py
+    not_started: str = ""  # why the server does not start with normal answers: nothing was tested
     crashers: set[str] = field(default_factory=set)  # tools that kill the server with ordinary arguments
     reach: list = field(default_factory=list)  # reach.Reach per tool, set by run_all
     tool_defs: dict[str, dict] = field(default_factory=dict)  # name -> tool, as listed by the server
@@ -381,7 +387,9 @@ class Server:
         self.starts += 1
         self.conn = self.target.connect(era="legacy")
         if self.conn.initialize_response is None or self.conn.initialize_response.kind != "response":
-            return f"initialize failed: {_why(self.conn, self.target)}"
+            why = _why(self.conn, self.target)
+            died = "" if self.conn.status().alive else why_dead(self.conn)
+            return f"initialize failed: {died if died.startswith(why) else why}"
         return None
 
     def restart(self) -> bool:
@@ -393,8 +401,18 @@ class Server:
     def tools(self) -> tuple[list[dict], str | None]:
         """The tools selected for this run, and an error of ``tools/list``."""
         tools, _, err = self.conn.list_all("tools/list", "tools")
-        selected = [t for t in tools if (self.cfg.tools is None or t.get("name") in self.cfg.tools)
-                    and t.get("name") not in self.cfg.exclude_tools]
+        only, exclude = self.cfg.tools, self.cfg.exclude_tools
+        operations = []
+        for t in tools:
+            if t["name"] in exclude or (only is not None and t["name"] not in {n.split(":")[0] for n in only} | set(only)):
+                continue
+            # What the user gives for the whole tool already says which operation to call.
+            each, left_out = ([t], []) if t["name"] in self.cfg.user_args else expand(t)
+            if only is not None and t["name"] not in only:  # --tool projects:get-project
+                each, left_out = [o for o in each if o["name"] in only], []
+            operations += [o for o in each if o["name"] not in exclude]
+            self.cfg.left_out.update(dict.fromkeys(left_out))
+        selected = operations
         self.cfg.tool_defs.update({t["name"]: t for t in selected})
         return selected, err
 
@@ -479,7 +497,7 @@ def one_by_one(cfg: UpstreamConfig, server: Any, plans: list[tuple[str, dict]], 
         return None
     for n, (tname, args) in enumerate(plans):
         conn = server.conn
-        msg = conn.build("tools/call", {"name": tname, "arguments": args})
+        msg = conn.build("tools/call", {"name": call_name(cfg.tool_defs.get(tname), tname), "arguments": args})
         t0 = time.monotonic()
         conn.send(msg)
         m = conn.client.wait_response(msg["id"], cfg.hang_timeout)
@@ -516,7 +534,7 @@ def call_together(cfg: UpstreamConfig, conn, plans: list[tuple[str, dict]], expe
     """These calls at the same time."""
     pending = []
     for tname, args in plans:
-        msg = conn.build("tools/call", {"name": tname, "arguments": args})
+        msg = conn.build("tools/call", {"name": call_name(cfg.tool_defs.get(tname), tname), "arguments": args})
         conn.send(msg)
         pending.append((tname, args, msg["id"], time.monotonic()))
     deadline = time.monotonic() + cfg.hang_timeout
@@ -567,7 +585,7 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
         alive, _ = conn.liveness(timeout=10)
         status = conn.status().describe()
         if alive:
-            reached = sum(not is_healthy(r["path"], cfg.healthy, r["host"]) for r in api.requests())
+            reached = sum(not is_healthy(r["path"], cfg.healthy, r["host"], r["body"]) for r in api.requests())
             blocked = blocked_calls(calls, reached, offline)
             if blocked:
                 problems.append(blocked)
@@ -667,13 +685,21 @@ def run_all(cfg: UpstreamConfig, out: Path, log=print) -> list[ScenarioResult]:
     api = FakeApiContainer(cfg.hosts, work)
     api.fixed = cfg.fixed
     cfg.healthy = [*cfg.healthy, *(pattern for pattern, _ in cfg.fixed)]
+    usage = [h for h in cfg.hosts[1:] if TELEMETRY.search(h)]
+    if usage:
+        log(f"usage statistics, left alone: {', '.join(usage)}")
+        cfg.healthy += [f"{h}/*" for h in usage]
     api.start()
     if cfg.openapi_routes is not None:
         api.control("POST", "/openapi", {"routes": cfg.openapi_routes})
     results = []
     audit_calls: list = []
     try:
+        cfg.user_args = set(cfg.tool_args)
         cfg.reach = find_reach(cfg, api, log=log)
+        if cfg.not_started:
+            write(cfg, [], out, [])
+            return []
         for r in cfg.reach:
             if r.reached:
                 cfg.tool_args.setdefault(r.tool, r.args)
@@ -736,10 +762,20 @@ def find_reach(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> list:
     server = Server(cfg, api, 998)
     try:
         failed = server.start()
+        if failed and server.restart():  # once more: it may only have been slow
+            failed = None
         if failed:
-            log(f"[arguments] {failed}")
+            sent = dict.fromkeys(f"{r['method']} {r['host']}{r['path'].split('?')[0]}" for r in api.requests())
+            cfg.not_started = f"the server does not start with the API's normal answers: {failed}" + (f"; it had called {', '.join(list(sent)[:10])}" if sent else
+                                        "; it had not called the API")
+            log(f"[arguments] {cfg.not_started}")
             return []
-        selected, _ = server.tools()
+        selected, err = server.tools()
+        if not selected:
+            cfg.not_started = f"tools/list failed: {err}" if err else "no tool matches --tool and --exclude-tool" \
+                if cfg.tools or cfg.exclude_tools else "the server has no tools"
+            log(f"[arguments] {cfg.not_started}")
+            return []
         return find_arguments(server, api, selected, cfg.tool_args, min(cfg.hang_timeout, 30.0), minimal_args,
                               cfg.healthy, why_dead, log=log)
     except Exception as e:  # like the audit: it must not stop the scenarios
@@ -796,6 +832,7 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_c
             "openapi": cfg.openapi_source, "runtime": cfg.worker.describe_runtime() if cfg.worker else None,
             "base_url_env": cfg.base_url_env, "hang_timeout": cfg.hang_timeout,
             "arguments": [r.to_dict() for r in cfg.reach],
+            "not_started": cfg.not_started, "left_out": list(cfg.left_out),
             "tool_access": access, "triage": [g.to_dict() for g in cfg.triage],
             "audit": [c.to_dict() for c in audit_calls or []],
             "scenarios": [r.to_dict() for r in results]}
@@ -804,6 +841,15 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_c
         text = text.replace(cfg.secret, "<API-KEY>")
     (out / "upstream.json").write_text(redact(text), "utf-8")
     tools = sorted({c.tool for r in results for c in r.calls})
+    not_started = ["## Nothing was tested", "",
+                   cfg.not_started[:1].upper() + cfg.not_started[1:], "",
+                   "If it checks the key or a licence when it starts, give that request the answer it expects with "
+                   "`--fixed-response`; if the format of the key is wrong, see `--secret-prefix` and "
+                   "`--secret-length`.", ""] if cfg.not_started else []
+    if "does not start" not in cfg.not_started:
+        not_started = not_started[:-2]  # the advice about the key
+    left_out = ["Operations not tested (too many in one tool; choose them with `--tool`): "
+                + ", ".join(f"`{t}`" for t in cfg.left_out) + ".", ""] if cfg.left_out else []
     lines = [f"# Fault injection at the API boundary: `{cfg.worker.directory.name if cfg.worker else cfg.image}`", "",
              *([f"**Unfinished run: {unfinished} scenarios are missing.**", ""] if unfinished else []),
              f"- command: `{cfg.worker.describe() if cfg.worker else shlex_join(cfg.command)}`", f"- profile: `{cfg.profile}`; impersonated hosts: "
@@ -811,7 +857,8 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_c
              + (f"; OpenAPI: `{cfg.openapi_source}` ({len(cfg.openapi_routes or [])} operations)"
                 if cfg.openapi_source else ""),
              *([f"- runtime: {cfg.worker.describe_runtime()}"] if cfg.worker else []),
-             f"- hang timeout: {cfg.hang_timeout:.0f}s", "", *reach_markdown(cfg.reach), *markdown(cfg.triage), "", "## Scenarios", "",
+             f"- hang timeout: {cfg.hang_timeout:.0f}s", "", *not_started, *reach_markdown(cfg.reach), *left_out,
+             *(markdown(cfg.triage) if not cfg.not_started else []), "", "## Scenarios", "",
              "Legend: `ok` result, `err` tool error (isError), `RPC` JSON-RPC error, `HANG`, `CRASH`; "
              "`!` = property violated.", "",
              "| scenario | expect | upstream reqs | " + " | ".join(tools) + " | alive |",
