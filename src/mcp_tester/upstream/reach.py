@@ -133,6 +133,7 @@ class Reach:
     crash: str = ""  # how the server died, if some arguments killed it
     crash_args: dict = field(default_factory=dict)
     control_fails: str = ""  # it reached the API, and its normal answer gave this error
+    shared: bool = False  # it only calls the API when no other tool fetched the same before
 
     @property
     def no_route(self) -> bool:
@@ -223,6 +224,39 @@ def find_arguments(server, api, tools: list[dict], tool_args: dict[str, dict], t
         + (f"; CRASH: {', '.join(r.tool for r in out if r.crash)}" if any(r.crash for r in out) else "")
         + (f"; NOT TESTED: {', '.join(untested)}" if untested else ""))
     return out
+
+
+MAX_FRESH = 10
+
+
+def check_shared(out: list[Reach], tools: list[dict], fresh: Callable, api, timeout: float, healthy: list[str],
+                 settle: float = 0.3, log=print) -> None:
+    """A tool that answers without calling the API may only use what another
+    tool fetched before it (a catalogue, a schema). Call each of those first in
+    a server of its own: ``fresh`` starts one, or returns None."""
+    schemas = {t["name"]: t for t in tools}
+    shared = []
+    for r in [r for r in out if not r.reached and r.outcome == "result" and not r.no_route][:MAX_FRESH]:
+        server = fresh()
+        if server is None:
+            break
+        try:
+            time.sleep(settle)
+            seen = len(api.requests())
+            conn = server.conn
+            msg = conn.build("tools/call", {"name": call_name(schemas[r.tool], r.tool), "arguments": r.args})
+            conn.send(msg)
+            conn.client.wait_response(msg["id"], timeout)
+            time.sleep(settle)
+            r.shared = any(not is_healthy(q["path"], healthy, q.get("host", ""), q.get("body", ""))
+                           for q in api.requests()[seen:])
+        finally:
+            server.stop()
+        if r.shared:
+            r.reached = True
+            shared.append(r.tool)
+    if shared:
+        log(f"[arguments] {len(shared)} more call it when they go first, and share the answer: {', '.join(shared)}")
 
 
 def _outcome(m, conn) -> tuple[str, str]:

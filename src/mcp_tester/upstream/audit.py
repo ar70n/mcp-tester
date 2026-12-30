@@ -396,17 +396,23 @@ CODE_PROBES = {
 }
 
 def code_tools(tools):
-    """The tools that look like they run caller-supplied code."""
-    out = []
+    """The tools that look like they run caller-supplied code. Of a tool with
+    many operations, those that take code, or else the first one: the
+    description is the same for all of them."""
+    out: list[dict] = []
+    by_text: dict[str, dict] = {}
     for t in tools:
         name, desc = t.get("name", ""), t.get("description", "") or ""
         props = (t.get("inputSchema") or {}).get("properties") or {}
         has_code_arg = any(CODE_ARG.match(k) and isinstance(s, dict)
                            and (s.get("type") == "string" or "string" in (s.get("type") or []))
                            for k, s in props.items())
-        if has_code_arg or CODE_NAME.search(name) or CODE_DESC.search(desc):
+        if has_code_arg:
             out.append(t)
-    return out
+        elif CODE_NAME.search(name) or CODE_DESC.search(desc):
+            by_text.setdefault(call_name(t, name), t)
+    taken = {call_name(t, t.get("name", "")) for t in out}
+    return out + [t for tool, t in by_text.items() if tool not in taken]
 
 
 def _code_arg_name(schema):

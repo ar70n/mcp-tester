@@ -724,7 +724,8 @@ def run_all(cfg: UpstreamConfig, out: Path, log=print) -> list[ScenarioResult]:
         if cfg.audit:
             audit_calls += run_audit_pass(cfg, api, log=log)
         from .audit import offline_tools
-        offline = offline_tools(audit_calls) | {r.tool for r in cfg.reach if not r.reached}
+        offline = (offline_tools(audit_calls) | {r.tool for r in cfg.reach if not r.reached}) - {
+            r.tool for r in cfg.reach if r.shared}
         start = time.monotonic()
         for i, s in enumerate(names):
             results.append(run_scenario(cfg, api, s, i, log=log, offline=offline))
@@ -766,7 +767,7 @@ def _isolation(cfg: UpstreamConfig, api: FakeApiContainer, target: Target, conn,
 
 def find_reach(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> list:
     """Arguments with which each tool calls the API (see reach.py)."""
-    from .reach import find_arguments
+    from .reach import check_shared, find_arguments
     api.configure("ok", cfg.profile, cfg.healthy)
     server = Server(cfg, api, 998)
     try:
@@ -785,8 +786,18 @@ def find_reach(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> list:
                 if cfg.tools or cfg.exclude_tools else "the server has no tools"
             log(f"[arguments] {cfg.not_started}")
             return []
-        return find_arguments(server, api, selected, cfg.tool_args, min(cfg.hang_timeout, 30.0), minimal_args,
-                              cfg.healthy, why_dead, log=log)
+        timeout = min(cfg.hang_timeout, 30.0)
+        out = find_arguments(server, api, selected, cfg.tool_args, timeout, minimal_args, cfg.healthy, why_dead, log=log)
+        started = iter(range(1000, 2000))
+
+        def fresh() -> Server | None:
+            alone = Server(cfg, api, next(started))
+            if alone.start() is None:
+                return alone
+            alone.stop()
+            return None
+        check_shared(out, selected, fresh, api, timeout, cfg.healthy, log=log)
+        return out
     except Exception as e:  # like the audit: it must not stop the scenarios
         log(f"[arguments] harness error: {type(e).__name__}: {e}")
         return []

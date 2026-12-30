@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from mcp_tester.cli import _canary
 from mcp_tester.upstream import fakeapi
+from mcp_tester.upstream.audit import code_tools
 from mcp_tester.upstream.reach import Reach, markdown
 from mcp_tester.upstream.runner import TELEMETRY, Server, UpstreamConfig, minimal_args, write
 from mcp_tester.upstream.variants import MAX_VARIANTS, call_name, expand
@@ -100,3 +101,11 @@ def test_choosing_tools_and_operations():
     assert names(only=["nope"]) == []
     assert names(exclude=["read:a"]) == ["read:b", "x"] and names(exclude=["read"]) == ["x"]
     assert names(args={"read"}) == ["read", "x"] and names(args={"read:a"}) == ["read:a", "read:b", "x"]
+
+
+def test_code_probes_are_not_repeated_for_every_operation():
+    menu = {"name": "make", "description": "Runs code in a sandbox", "inputSchema": {
+        "type": "object", "required": ["type"], "properties": {"type": {"enum": ["a", "b", "c"]}}}}
+    assert [t["name"] for t in code_tools(expand(menu)[0])] == ["make:a"]
+    menu["inputSchema"]["properties"]["code"] = {"type": "string"}
+    assert len(code_tools(expand(menu)[0])) == 3
