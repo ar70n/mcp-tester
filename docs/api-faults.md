@@ -74,8 +74,8 @@ says **Nothing was tested** and why, and the command exits with status 2.
 
 ## What it checks
 
-For each of 34 scenarios (malformed, huge or deeply nested bodies, odd status
-codes, echoed requests, redirects, stalls, a next-page pointer that never
+For each of 35 scenarios (malformed, huge or deeply nested bodies, odd status
+codes, errors with status 200, echoed requests, redirects, stalls, a next-page pointer that never
 advances...) every tool is called once, all at the same time (10 at a time when
 the answers are huge), and checked for:
 
@@ -87,7 +87,7 @@ the answers are huge), and checked for:
 - a JSON-RPC error where the spec expects a tool error (`isError: true`);
 - stack traces in the output;
 - the API key (a random canary) coming back;
-- failures reported as success;
+- wrong data (see below) and failures reported as success;
 - unbounded output;
 - an answer shortly after `--hang-timeout` (`slow-answer`): the tool has a limit
   of its own, so it is informational, not a hang;
@@ -105,6 +105,22 @@ A server with more than a hundred tools can take half an hour. The scenarios
 where the API stops answering run first, each scenario prints an estimate of the
 time left, and the report is written as it goes, so a run that is stopped still
 leaves one.
+
+### Wrong data
+
+An error is a nuisance, but a wrong answer is believed. These are the violations
+to look at first:
+
+| Violation | What the model is told |
+|---|---|
+| `hidden-failure` | The API failed, and the answer is "no results" or "done", with nothing about the failure. |
+| `misleading-error` | "Project not found", when the API said that the key is wrong, or that it is out of service. |
+| `truncated-list` | The first page of a list as if it was all: the tool does not ask for the next one, and its answer does not tell that there is more. |
+| `silent-failure` | The text does tell the failure, but without `isError: true`. |
+
+The pages are tested in the audit, one tool at a time, and also with a second
+page that fails. It needs an API whose answers have a pointer to the next page:
+use `--openapi` or a `--profile`, because the `generic` one has none.
 
 ## Profiles and arguments
 

@@ -13,7 +13,7 @@ npm = "@notionhq/notion-mcp-server@2.7.0"
 cmd = "node /app/node_modules/@notionhq/notion-mcp-server/bin/cli.mjs"
 upstream = ["--host", "api.notion.com", "--secret-env", "NOTION_TOKEN"]
 run = ["--env", "NOTION_TOKEN=ntn_test"]
-known.upstream = [["hang", "stall", "*"], ["hang", "trickle", "*"], ["silent-failure", "500-html", "*"]]
+known.upstream = [["hang", "stall", "*"], ["hang", "trickle", "*"], ["*-failure", "500-html", "*"]]
 
 [mapbox]
 npm = "@mapbox/mcp-server@0.20.1"
@@ -34,14 +34,14 @@ npm = "tavily-mcp@0.2.22"
 cmd = "node /app/node_modules/tavily-mcp/build/index.js"
 upstream = ["--profile", "tavily", "--host", "api.tavily.com", "--secret-env", "TAVILY_API_KEY", "--secret-prefix", "tvly-"]
 run = ["--env", "TAVILY_API_KEY=tvly-test"]
-known.upstream = [["protocol-error", "*", "*"], ["silent-failure", "*", "*"]]
+known.upstream = [["protocol-error", "*", "*"], ["*-failure", "*", "*"]]
 
 [exa]
 npm = "exa-mcp-server@3.7.0"
 cmd = "node /app/node_modules/exa-mcp-server/dist/stdio.cjs"
 upstream = ["--profile", "exa", "--host", "api.exa.ai", "--secret-env", "EXA_API_KEY"]
 run = ["--env", "EXA_API_KEY=test"]
-known.upstream = [["hang", "stall", "*"], ["silent-failure", "*", "*"]]
+known.upstream = [["hang", "stall", "*"], ["*-failure", "*", "*"]]
 
 [firecrawl]
 npm = "firecrawl-mcp@3.47.0"

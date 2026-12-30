@@ -43,6 +43,8 @@ LIKELIHOOD: dict[str, tuple[int, str]] = {
     "500-html": (COMMON, "an API outage"),
     "502-empty": (COMMON, "an API outage behind a load balancer"),
     "503-json": (COMMON, "an API outage or maintenance"),
+    "error-200": (RARE, "most REST APIs use the status; a few report errors like this"),
+    "error-200/graphql": (COMMON, "how GraphQL APIs report errors"),
     "weird-unicode": (COMMON, "user content is full of it"),
     "422-echo-input": (OCCASIONAL, "the default validation error of FastAPI, but only of APIs built that way"),
     "stall": (OCCASIONAL, "an overloaded API or a lost connection; seldom without the API closing it in the end"),
@@ -72,6 +74,7 @@ LIKELIHOOD: dict[str, tuple[int, str]] = {
     "audit/plain": (COMMON, "happens with ordinary arguments and answers"),
     "audit/arguments": (COMMON, "happens with ordinary arguments"),
     "audit/connect": (OCCASIONAL, "a connection that fails"),
+    "audit/pages": (OCCASIONAL, "only when there is more than one page"),
     "audit/isolation": (COMMON, "two users at the same time are enough"),
     "audit/inject": (OCCASIONAL, "needs a hostile argument (prompt injection)"),
     "audit/code": (COMMON, "any client that can call the code tool"),
@@ -86,6 +89,8 @@ IMPACT: dict[str, int] = {
     "blocked-server": HIGH,  # one stuck call stops every tool, also for other requests of the client
     "hang": MEDIUM, "invalid": MEDIUM, "unbounded-pagination": MEDIUM, "key-on-redirect": MEDIUM,
     "key-in-url": MEDIUM, "spec-mismatch": MEDIUM,
+    "hidden-failure": MEDIUM,  # HIGH for writes
+    "misleading-error": MEDIUM, "truncated-list": MEDIUM,
     "silent-failure": LOW,  # MEDIUM for writes: the model believes that something was done
     "annotation-mismatch": LOW, "protocol-error": LOW, "internals": LOW, "unbounded": LOW,
     "runtime-crash": LOW,  # production runs Cloudflare's current runtime, not the version the project pins
@@ -181,6 +186,8 @@ def score(kind: str, scenario: str, access: str) -> int:
         if scenario == "empty-body":  # "deleted" with no body is how many APIs answer a write
             return 1
         impact = MEDIUM
+    if kind == "hidden-failure" and access == "write":
+        impact = HIGH
     return likelihood * impact
 
 
@@ -210,7 +217,15 @@ def advice(kind: str, scenarios: list[str], access: str) -> str:
         if access == "read":
             return "safe to time out and retry"
         return "find out whether the tool writes before proposing a timeout"
-    if kind == "silent-failure" and access == "write":
+    if scenarios and set(scenarios) == {"error-200"}:
+        return "only matters if the vendor's API reports errors with status 200"
+    if kind == "hidden-failure" and access != "write":
+        return "the model tells the user that there is nothing, or gives incomplete data as complete"
+    if kind == "misleading-error":
+        return "the model gives up or looks for something else, instead of retrying or asking for a valid key"
+    if kind == "truncated-list":
+        return "check that the vendor's API pages this list; the answer should give the cursor or say that there is more"
+    if kind in ("silent-failure", "hidden-failure") and access == "write":
         return "the model believes that the operation was done"
     if kind == "code-env-exposure":
         return "any client reading the operator's credentials: report privately to the vendor and the SDK"

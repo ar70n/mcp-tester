@@ -19,7 +19,7 @@ def _req(method: str, path: str) -> dict:
 
 
 def test_every_scenario_has_a_likelihood():
-    assert {s for s in LIKELIHOOD if not s.startswith("audit/")} == set(fakeapi.SCENARIOS)
+    assert {s for s in LIKELIHOOD if "/" not in s} == set(fakeapi.SCENARIOS)
 
 
 def test_access_comes_from_what_the_tool_sends():

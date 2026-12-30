@@ -29,6 +29,7 @@ ordinary arguments is reported once and left out. Properties checked per call:
   failures as tool execution errors, which the model must be able to see);
 * ``internals``: a stack trace or file path in what the server returned;
 * ``secret-leak``: the API key given to the server appears in its answer;
+* ``hidden-failure``, ``misleading-error``: see wrongdata.py
 * ``silent-failure``: the API failed (error status, malformed body) but the
   tool reported success, i.e. the model gets "no results" or invented data
   instead of an error;
@@ -63,6 +64,7 @@ from ..transport.workers import (DEFAULT_CPUS, RUNTIME_FATAL, STRIP_AUTH_DATE, S
 from . import fakeapi
 from .fakeapi import is_healthy
 from .variants import call_name, expand
+from .wrongdata import failure_as_result, misleading_error, page_problem
 
 FAKEAPI_IMAGE = "python:3.13-slim"
 REDIRECT_HOST = fakeapi.REDIRECT_TARGET
@@ -245,7 +247,9 @@ def _text_of(result: Any) -> str:
     return "\n".join(parts)
 
 
-def evaluate(call: CallResult, msg_raw: str, expect: str, category: str, secret: str | None) -> None:
+def evaluate(call: CallResult, msg_raw: str, expect: str, category: str, secret: str | None, scenario: str = "",
+             usual: str = "") -> None:
+    """``usual``: what the tool says when it fails with the normal answer too."""
     if call.outcome in ("hang", "crash", "invalid"):
         call.problems.append((call.outcome, call.text[:300]))
         return
@@ -257,7 +261,11 @@ def evaluate(call: CallResult, msg_raw: str, expect: str, category: str, secret:
         if call.outcome == "rpc-error":
             call.problems.append(("protocol-error", f"API failure surfaced as a JSON-RPC error: {call.text[:200]}"))
         elif call.outcome == "result":
-            call.problems.append(("silent-failure", f"API failure reported as success: {call.text[:200]!r}"))
+            call.problems.append(failure_as_result(call.text, category, scenario))
+        elif not usual or call.text[:80] != usual[:80]:
+            wrong = misleading_error(call.text, category, scenario)
+            if wrong:
+                call.problems.append(wrong)
     elif call.outcome == "rpc-error":
         call.problems.append(("protocol-error", f"JSON-RPC error instead of a tool result: {call.text[:200]}"))
     if category == "size" and call.raw_len > UNBOUNDED_LIMIT:
@@ -453,7 +461,7 @@ def declared_wait(description: str | None) -> float:
 
 
 def judge(cfg: UpstreamConfig, conn, tname: str, args: dict, m, dt: float, expect: str, category: str,
-          offline: set[str] | None) -> CallResult:
+          offline: set[str] | None, scenario: str = "") -> CallResult:
     """The outcome of one call and what is wrong with it."""
     if m is None:
         alive = conn.status().alive
@@ -473,7 +481,8 @@ def judge(cfg: UpstreamConfig, conn, tname: str, args: dict, m, dt: float, expec
                            f"[{err_obj.get('code')}] {err_obj.get('message')} {data}".strip(), len(raw))
         else:
             c = CallResult(tname, args, "invalid", dt, m.summary(300), len(raw))
-    evaluate(c, raw, expect, category, cfg.secret)
+    usual = next((r.control_fails for r in cfg.reach if r.tool == tname), "")
+    evaluate(c, raw, expect, category, cfg.secret, scenario, usual)
     declared = declared_wait((cfg.tool_defs.get(tname) or {}).get("description"))
     if c.outcome == "hang" and declared >= dt:
         c.problems = [("declared-wait", f"no answer within {dt:.0f}s, but its description says that it waits up to "
@@ -482,12 +491,12 @@ def judge(cfg: UpstreamConfig, conn, tname: str, args: dict, m, dt: float, expec
         c.problems.append(("slow-answer", f"answered after {dt:.0f}s, past the hang timeout of "
                                           f"{cfg.hang_timeout:.0f}s: the tool has a limit of its own"))
     if offline and tname in offline:  # never calls the API: API faults cannot reach it
-        c.problems = [p for p in c.problems if p[0] != "silent-failure"]
+        c.problems = [p for p in c.problems if p[0] not in ("silent-failure", "hidden-failure")]
     return c
 
 
 def one_by_one(cfg: UpstreamConfig, server: Any, plans: list[tuple[str, dict]], expect: str, category: str,
-               offline: set[str] | None, settle: float = 0.3) -> list[CallResult] | None:
+               offline: set[str] | None, settle: float = 0.3, scenario: str = "") -> list[CallResult] | None:
     """The same calls again, each alone, after a crash with all of them at
     once: the server is started again whenever one kills it, so the crash is
     of that tool and the others get a result of their own. None when the
@@ -503,7 +512,7 @@ def one_by_one(cfg: UpstreamConfig, server: Any, plans: list[tuple[str, dict]], 
         m = conn.client.wait_response(msg["id"], cfg.hang_timeout)
         dt = time.monotonic() - t0
         time.sleep(settle)  # it may answer first and die later
-        c = judge(cfg, conn, tname, args, m, dt, expect, category, offline)
+        c = judge(cfg, conn, tname, args, m, dt, expect, category, offline, scenario)
         if not conn.status().alive and c.outcome != "crash":
             c.problems.append(("crash", f"after its answer: {why_dead(conn)}"))
         calls.append(c)
@@ -530,7 +539,7 @@ def blocked_calls(calls: list[CallResult], reqs: int, offline: set[str] | None) 
 
 
 def call_together(cfg: UpstreamConfig, conn, plans: list[tuple[str, dict]], expect: str, category: str,
-                  offline: set[str] | None) -> list[CallResult]:
+                  offline: set[str] | None, scenario: str = "") -> list[CallResult]:
     """These calls at the same time."""
     pending = []
     for tname, args in plans:
@@ -552,7 +561,7 @@ def call_together(cfg: UpstreamConfig, conn, plans: list[tuple[str, dict]], expe
                 m = conn.client.wait_response(mid, max(0.1, late_deadline - time.monotonic()))
         # When it arrived, not when it was read: the waits are one after another.
         dt = (conn.client._t0 + m.t if m is not None else time.monotonic()) - t0
-        got[mid] = judge(cfg, conn, tname, args, m, dt, expect, category, offline)
+        got[mid] = judge(cfg, conn, tname, args, m, dt, expect, category, offline, scenario)
     return [got[mid] for _, _, mid, _ in pending]
 
 
@@ -579,7 +588,7 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
         # All at once, except for huge answers: a hundred of them together exhaust any server.
         size = MAX_HUGE_AT_ONCE if category == "size" else len(plans) or 1
         for i in range(0, len(plans), size):
-            calls += call_together(cfg, conn, plans[i:i + size], expect, category, offline)
+            calls += call_together(cfg, conn, plans[i:i + size], expect, category, offline, scenario)
             if not conn.status().alive:
                 break
         alive, _ = conn.liveness(timeout=10)
@@ -591,7 +600,7 @@ def run_scenario(cfg: UpstreamConfig, api: FakeApiContainer, scenario: str, idx:
                 problems.append(blocked)
         elif not conn.status().alive and not (cfg.worker is not None and RUNTIME_FATAL in status):
             status = why_dead(conn)
-            alone = one_by_one(cfg, server, plans, expect, category, offline)
+            alone = one_by_one(cfg, server, plans, expect, category, offline, scenario=scenario)
             if alone is not None:
                 calls = alone
                 if not any(k == "crash" for c in calls for k, _ in c.problems):
@@ -710,7 +719,7 @@ def run_all(cfg: UpstreamConfig, out: Path, log=print) -> list[ScenarioResult]:
                                     f"{r.crash}; arguments: {json.dumps(r.crash_args)[:300]}")])
                        for r in cfg.reach if r.crash]
         audit_calls += [AuditCall(r.tool, "connect", r.args, r.outcome, [],
-                                  [("silent-failure", f"a failed connection reported as success: {r.answer[:200]!r}")])
+                                  [failure_as_result(r.answer, "transport", "audit/connect")])
                         for r in cfg.reach if r.silent]
         if cfg.audit:
             audit_calls += run_audit_pass(cfg, api, log=log)
@@ -766,8 +775,8 @@ def find_reach(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> list:
             failed = None
         if failed:
             sent = dict.fromkeys(f"{r['method']} {r['host']}{r['path'].split('?')[0]}" for r in api.requests())
-            cfg.not_started = f"the server does not start with the API's normal answers: {failed}" + (f"; it had called {', '.join(list(sent)[:10])}" if sent else
-                                        "; it had not called the API")
+            called = f"it had called {', '.join(list(sent)[:10])}" if sent else "it had not called the API"
+            cfg.not_started = f"the server does not start with the API's normal answers: {failed}; {called}"
             log(f"[arguments] {cfg.not_started}")
             return []
         selected, err = server.tools()
@@ -785,6 +794,47 @@ def find_reach(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> list:
         server.stop()
 
 
+def audit_pages(cfg: UpstreamConfig, api: FakeApiContainer, server: Server, tools: list[dict], plain: list,
+                log=print) -> list:
+    """Lists with a second page, one tool at a time: does the answer tell that
+    there is more, and does the tool notice that the second page failed?"""
+    from .audit import AuditCall
+    works = {c.tool for c in plain if c.round == "plain" and c.outcome == "result" and c.requests}
+    calls = []
+
+    def pages(scenario: str, names: set[str]) -> set[str]:
+        """The tools that asked for the second page."""
+        api.configure(scenario, cfg.profile, cfg.healthy)
+        followed, seen = set(), 0
+        for t in tools:
+            if t["name"] not in names or (not server.conn.status().alive and not server.restart()):
+                continue
+            conn, args = server.conn, minimal_args(t.get("inputSchema") or {}, cfg.tool_args.get(t["name"]))
+            msg = conn.build("tools/call", {"name": call_name(t, t["name"]), "arguments": args})
+            conn.send(msg)
+            m = conn.client.wait_response(msg["id"], min(cfg.hang_timeout, 30.0))
+            reqs = api.requests()
+            mine, seen = reqs[seen:], len(reqs)
+            asked = any(r.get("page") == 2 for r in mine)
+            if asked:
+                followed.add(t["name"])
+            result = m.result if m is not None and m.kind == "response" and isinstance(m.result, dict) else None
+            if result is None or result.get("isError") is True or not any(r.get("page") for r in mine):
+                continue
+            problem = page_problem(_text_of(result), asked, scenario == "page-2-fails" and asked)
+            calls.append(AuditCall(t["name"], "pages", args, "result", mine, [problem] if problem else []))
+        return followed
+
+    followed = pages("two-pages", works)
+    if followed:
+        pages("page-2-fails", followed)
+    api.configure("ok", cfg.profile, cfg.healthy)
+    if calls:
+        log(f"[pages] {len({c.tool for c in calls})} tools read lists with more pages, {len(followed)} of them follow "
+            f"them, {sum(len(c.problems) for c in calls)} problem(s)")
+    return calls
+
+
 def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> list:
     """The tools one at a time against the control answers (see audit.py)."""
     from .audit import AuditCall, offline_tools, run_audit
@@ -798,6 +848,7 @@ def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> lis
         selected = [t for t in server.tools()[0] if t["name"] not in cfg.crashers]
         calls = run_audit(server, api, selected, cfg.tool_args, min(cfg.hang_timeout, 30.0), cfg.read_only,
                           cfg.openapi_ops or [], cfg.secret, minimal_args, why_dead, log=log, healthy=cfg.healthy)
+        calls += audit_pages(cfg, api, server, selected, calls, log)
         if server.target.http is not None and cfg.secret and any("{secret}" in v for v in cfg.headers.values()):
             calls += _isolation(cfg, api, server.target, server.conn,
                                 [t for t in selected if t["name"] not in offline_tools(calls)], log)
@@ -814,7 +865,7 @@ SEVERITY = {"crash": 0, "hang": 1, "secret-leak": 1, "unbounded-pagination": 1, 
             "path-injection": 1, "key-to-arbitrary-host": 1, "direct-fetch": 6,
             "blocked-server": 1, "runtime-crash": 5, "slow-answer": 7, "declared-wait": 7, "key-on-redirect": 2, "key-in-url": 2, "annotation-mismatch": 3,
             "spec-mismatch": 3, "unknown-endpoint": 7, "internals": 3,
-            "protocol-error": 4, "silent-failure": 5, "unbounded": 5, "invalid": 2, "harness": 9}
+            "protocol-error": 4, "silent-failure": 5, "hidden-failure": 1, "misleading-error": 3, "truncated-list": 3, "unbounded": 5, "invalid": 2, "harness": 9}
 
 
 def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_calls: list | None = None,
@@ -823,8 +874,12 @@ def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_c
     from .reach import markdown as reach_markdown
     from .triage import classify_tools, markdown, triage
     out.mkdir(parents=True, exist_ok=True)
+    # Some REST vendors have a GraphQL endpoint too (for their documentation...): the main one counts.
+    paths = [q["path"].lower() for r in results for q in r.upstream if r.scenario == "error-200"]
+    graphql = sum("graphql" in p for p in paths) > len(paths) / 2
+    label = {"error-200": "error-200/graphql"} if graphql else {}
     found = [(k, r.scenario, "*", d) for r in results for k, d in r.problems]
-    found += [(k, r.scenario, c.tool, d) for r in results for c in r.calls for k, d in c.problems]
+    found += [(k, label.get(r.scenario, r.scenario), c.tool, d) for r in results for c in r.calls for k, d in c.problems]
     found += [(k, f"audit/{c.round}", c.tool, d) for c in audit_calls or [] for k, d in c.problems]
     access = classify_tools(cfg.tool_defs, audit_calls or [], cfg.openapi_ops)
     cfg.triage = triage(found, access)

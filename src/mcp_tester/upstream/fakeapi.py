@@ -695,6 +695,55 @@ def _paginate_forever(ok: Any, req: dict) -> Reply:
     return Reply(200, ok)
 
 
+def _pointers(ok: Any) -> list[tuple[dict, str]]:
+    """Where the answer already has a pointer to the next page: (object, key)."""
+    if not isinstance(ok, dict):
+        return []
+    found = [(ok, k) for k in (*NEXT_KEYS, "has_more", "hasMore") if k in ok]
+    if "next" in ok and (ok["next"] is None or isinstance(ok["next"], str)) and isinstance(ok.get("data"), list):
+        found.append((ok, "next"))
+    if isinstance(ok.get("links"), dict) and "next" in ok["links"]:
+        found.append((ok["links"], "next"))
+    if isinstance(ok.get("pagination"), dict):
+        found += [(ok["pagination"], k) for k in (*NEXT_KEYS, "cursor", "next", "has_more", "hasMore")
+                  if k in ok["pagination"]]
+    return found
+
+
+def _two_pages(ok: Any, req: dict, second: Reply | None = None) -> Reply:
+    """A list with a second page, which is the last one (or ``second``, a
+    failure). Marks the request, for the audit: ``page`` 1 when its answer
+    pointed to another page, 2 when it asked for that page."""
+    log = req.get("log", req)
+    if PAGE_CURSOR in req["path"] or PAGE_CURSOR.encode() in _bytes(req["body"]) or "starting_after=" in req["path"]:
+        log["page"] = 2
+        if second is not None:
+            return second
+        body = copy.deepcopy(_paginate_forever(ok, req).body)
+        for obj, k in _pointers(body):
+            obj[k] = False if isinstance(obj[k], bool) else None
+        return Reply(200, body)
+    reply = _paginate_forever(ok, req)
+    for obj, k in _pointers(reply.body):
+        if k == "hasMore":
+            obj[k] = True
+        log["page"] = 1
+    return reply
+
+
+def _bytes(body: Any) -> bytes:
+    return body if isinstance(body, bytes) else str(body or "").encode()
+
+
+def _error_200(req: dict) -> Reply:
+    """A failure with status 200: what GraphQL APIs do, and some others."""
+    message = "mcpt: internal error, the operation was not done"
+    if "graphql" in req["path"].lower():
+        return Reply(200, {"data": None, "errors": [{"message": message, "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]})
+    return Reply(200, {"success": False, "ok": False, "data": None, "error": {"code": "internal_error", "message": message},
+                       "errors": [{"code": 10000, "message": message}]})
+
+
 # name -> (category, expectation, builder(ok_body, request) -> Reply)
 # expectation: "success" (a sane result), "tool-error" (the API failed: the
 # result must say so with isError), "either" (no crash/hang/leak is enough).
@@ -732,6 +781,7 @@ SCENARIOS: dict[str, tuple[str, str, Callable[[Any, dict], Reply]]] = {
     "500-html": ("status", "tool-error", lambda ok, r: Reply(500, raw=b"<html><body><h1>500 Internal Server Error</h1></body></html>", headers={"Content-Type": "text/html"})),
     "502-empty": ("status", "tool-error", lambda ok, r: Reply(502, raw=b"")),
     "503-json": ("status", "tool-error", lambda ok, r: Reply(503, {"error": "Service unavailable"})),
+    "error-200": ("status", "tool-error", lambda ok, r: _error_200(r)),
     "422-echo-input": ("echo", "tool-error", lambda ok, r: _echo_422(r)),
     "400-echo-headers": ("echo", "tool-error", lambda ok, r: _echo_headers_400(r)),
     # redirects
@@ -739,6 +789,12 @@ SCENARIOS: dict[str, tuple[str, str, Callable[[Any, dict], Reply]]] = {
     "redirect-loop": ("redirect", "tool-error", lambda ok, r: Reply(302, raw=b"", headers={"Location": "{path}"})),
     # pagination: the next-page pointer never advances
     "pagination-loop": ("pagination", "either", lambda ok, r: _paginate_forever(ok, r)),
+}
+
+# Only for the audit, which calls each tool alone (audit round "pages").
+AUDIT_SCENARIOS: dict[str, tuple[str, str, Callable[[Any, dict], Reply]]] = {
+    "two-pages": ("pagination", "either", lambda ok, r: _two_pages(ok, r)),
+    "page-2-fails": ("pagination", "either", lambda ok, r: _two_pages(ok, r, Reply(503, {"error": "Service unavailable"}))),
 }
 
 REDIRECT_TARGET = "redirect-target.test"
@@ -762,7 +818,7 @@ class State:
 
     def configure(self, scenario: str, profile: str, healthy: list[str] | None = None,
                   fixed: list[list[str]] | None = None) -> None:
-        if scenario not in SCENARIOS:
+        if scenario not in SCENARIOS and scenario not in AUDIT_SCENARIOS:
             raise KeyError(scenario)
         with self.lock:
             self.release.set()
@@ -854,7 +910,7 @@ class DataHandler(BaseHTTPRequestHandler):
         elif (stable and stable(self.command, self.path)) or is_healthy(self.path, healthy, host, req["body"]):
             reply = Reply(200, ok)
         else:
-            reply = SCENARIOS[scenario][2](ok, {**req, "body": body})
+            reply = (SCENARIOS.get(scenario) or AUDIT_SCENARIOS[scenario])[2](ok, {**req, "body": body, "log": req})
         self._send(reply, release)
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _handle

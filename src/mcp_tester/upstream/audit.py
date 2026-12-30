@@ -495,7 +495,7 @@ def run_code_probes(conn, api, tools, tool_args, timeout, secret, minimal_args, 
 @dataclass
 class AuditCall:
     tool: str
-    round: str  # arguments, connect (reach.py) | plain | inject | ssrf | isolation
+    round: str  # arguments, connect (reach.py) | plain | inject | ssrf | pages | isolation
     args: dict
     outcome: str
     requests: list[dict]
