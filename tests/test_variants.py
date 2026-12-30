@@ -104,7 +104,7 @@ def test_choosing_tools_and_operations():
 
 
 def test_code_probes_are_not_repeated_for_every_operation():
-    menu = {"name": "make", "description": "Runs code in a sandbox", "inputSchema": {
+    menu = {"name": "make", "description": "Run code in a sandbox", "inputSchema": {
         "type": "object", "required": ["type"], "properties": {"type": {"enum": ["a", "b", "c"]}}}}
     assert [t["name"] for t in code_tools(expand(menu)[0])] == ["make:a"]
     menu["inputSchema"]["properties"]["code"] = {"type": "string"}
