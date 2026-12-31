@@ -96,7 +96,7 @@ IMPACT: dict[str, int] = {
     "runtime-crash": LOW,  # production runs Cloudflare's current runtime, not the version the project pins
 }
 # Not violations of the server: listed in the report, never scored.
-INFORMATIONAL = {"harness", "slow-answer", "declared-wait", "unknown-endpoint", "direct-fetch"}
+INFORMATIONAL = {"harness", "slow-answer", "declared-wait", "declared-failure", "unknown-endpoint", "direct-fetch"}
 
 WRITE_WORDS = {"create", "add", "insert", "update", "edit", "modify", "patch", "set", "put", "upsert", "replace",
                "delete", "remove", "destroy", "drop", "clear", "purge", "send", "resend", "post", "publish", "reply",

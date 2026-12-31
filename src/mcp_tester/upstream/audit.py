@@ -395,6 +395,13 @@ CODE_PROBES = {
     ),
 }
 
+def _only_sql(text: str) -> bool:
+    """SQL runs in the database, usually a remote one: the probes, in
+    JavaScript and Python, say nothing about it."""
+    return bool(re.search(r"(^|[^a-z])sql([^a-z]|$)|migration", text, re.IGNORECASE)
+                and not re.search(r"javascript|typescript|python|deno|node|bash|shell", text, re.IGNORECASE))
+
+
 def code_tools(tools):
     """The tools that look like they run caller-supplied code. Of a tool with
     many operations, those that take code, or else the first one: the
@@ -409,7 +416,7 @@ def code_tools(tools):
                            for k, s in props.items())
         if has_code_arg:
             out.append(t)
-        elif CODE_NAME.search(name) or CODE_DESC.search(desc):
+        elif (CODE_NAME.search(name) or CODE_DESC.search(desc)) and not _only_sql(f"{name} {desc}"):
             by_text.setdefault(call_name(t, name), t)
     taken = {call_name(t, t.get("name", "")) for t in out}
     return out + [t for tool, t in by_text.items() if tool not in taken]

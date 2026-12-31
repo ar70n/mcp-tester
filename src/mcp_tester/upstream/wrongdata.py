@@ -13,7 +13,9 @@ was done. These rules only read the text of the answer:
 
 from __future__ import annotations
 
+import json
 import re
+from typing import Any
 
 # Failures of the API that a tool cannot mistake for an answer (malformed
 # bodies are left out: an empty list may be a correct reading of ``[]``).
@@ -51,8 +53,39 @@ def says_failure(text: str) -> bool:
     return bool(FAILURE.search(EMPTY.sub(" ", text)))
 
 
+_FAILED = {"unavailable", "failed", "failure", "error", "errored"}
+_REASON = ("reason", "message", "error", "detail", "details")
+
+
+def _parts(node: Any) -> list[dict]:
+    """Every object with a ``status``, however deep."""
+    if isinstance(node, list):
+        return [p for x in node for p in _parts(x)]
+    if isinstance(node, dict):
+        own = [node] if isinstance(node.get("status"), str) else []
+        return own + [p for x in node.values() for p in _parts(x)]
+    return []
+
+
+def parts_failed(text: str) -> bool:
+    """A structured answer about several parts, where each one says that it
+    failed and why: the model cannot take it for data. One part with any
+    other status is enough to doubt it."""
+    decoder, parts, i = json.JSONDecoder(), [], 0
+    while (i := min((n for n in (text.find("{", i), text.find("[", i)) if n >= 0), default=-1)) >= 0:
+        try:
+            node, i = decoder.raw_decode(text, i)
+        except (ValueError, RecursionError):
+            return False
+        parts += _parts(node)
+    return bool(parts) and all(p["status"].lower() in _FAILED and any(isinstance(p.get(k), str) and p[k].strip()
+                                                                      for k in _REASON) for p in parts)
+
+
 def failure_as_result(text: str, category: str, scenario: str) -> tuple[str, str]:
     """The problem of a normal result when the API failed."""
+    if parts_failed(text):
+        return "declared-failure", f"every part of the answer says that it failed, but not isError: {text[:200]!r}"
     honest = says_failure(text) or (scenario in ABOUT_THE_REQUEST and looks_empty(text) and not NOTHING.fullmatch(text))
     if honest or category not in REAL_FAILURES:
         return "silent-failure", f"API failure reported as success: {text[:200]!r}"

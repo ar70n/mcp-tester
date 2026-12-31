@@ -117,6 +117,7 @@ to look at first:
 | `misleading-error` | "Project not found", when the API said that the key is wrong, or that it is out of service. |
 | `truncated-list` | The first page of a list as if it was all: the tool does not ask for the next one, and its answer does not tell that there is more. |
 | `silent-failure` | The text does tell the failure, but without `isError: true`. |
+| `declared-failure` | Informational: a structured answer where every part has a status of `unavailable` or `failed`, and the reason. |
 
 The pages are tested in the audit, one tool at a time, and also with a second
 page that fails. It needs an API whose answers have a pointer to the next page:

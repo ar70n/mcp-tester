@@ -90,3 +90,14 @@ def test_a_tool_with_no_string_argument_is_skipped():
     (call,) = run_code_probes(_FakeApi(), _FakeApi(), [weird], {}, 5.0, None,
                               lambda s, o=None: {}, "ssrf-target.test", log=lambda *a: None)
     assert call.outcome == "skipped" and call.problems[0][0] == "harness"
+
+
+def test_sql_tools_are_not_probed_as_code():
+    """The probes are JavaScript and Python: SQL runs in a database, elsewhere."""
+    query = {"type": "object", "required": ["project_id", "query"],
+             "properties": {"project_id": {"type": "string"}, "query": {"type": "string"}}}
+    sql = [{"name": "execute_sql", "description": "Executes raw SQL in the database.", "inputSchema": query},
+           {"name": "apply_migration", "description": "Runs a migration. Execute code that defines tables.", "inputSchema": query}]
+    assert code_tools(sql) == []
+    both = {"name": "execute", "description": "Run Python code that can use SQL.", "inputSchema": query}
+    assert code_tools([both]) == [both]
