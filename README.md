@@ -147,6 +147,7 @@ Each one was reported with a way to reproduce it.
 | [FastMCP](https://github.com/PrefectHQ/fastmcp) | A proxy rejected `ping` from clients on the older protocol. | [#7082](https://github.com/PrefectHQ/fastmcp/issues/7082) · [#7454](https://github.com/PrefectHQ/fastmcp/pull/7454) |
 | [ToolHive](https://github.com/stacklok/toolhive) | Integers above 2^53 were rounded. | [#7519](https://github.com/stacklok/toolhive/issues/7519) · [#7629](https://github.com/stacklok/toolhive/pull/7629) |
 | [ToolHive](https://github.com/stacklok/toolhive) | Cancellations never reached the server behind the proxy. | [#7480](https://github.com/stacklok/toolhive/issues/7480) · [#7481](https://github.com/stacklok/toolhive/pull/7481) |
+| [Hugging Face MCP](https://github.com/huggingface/hf-mcp-server) | Repository details never returned when the Hub did not finish its answer. | [#325](https://github.com/huggingface/hf-mcp-server/issues/325) · [#326](https://github.com/huggingface/hf-mcp-server/pull/326) |
 
 ### Reported
 
