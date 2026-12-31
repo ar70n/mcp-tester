@@ -101,6 +101,8 @@ def test_an_answer_whose_parts_all_say_that_they_failed():
     assert score("declared-failure", "500-html", "read") == 0
     one_fine = json.dumps({"checks": [part, {"type": "logs", "status": "ok", "issues": []}]})
     assert kinds("result", one_fine, "500-html") == ["silent-failure"]
+    whole = json.dumps({"status": "error", "error": "Service unavailable"})
+    assert kinds("result", whole, "503-json") == ["silent-failure"]
     no_reason = json.dumps({"checks": [{"type": "logs", "status": "failed"}]})
     assert kinds("result", no_reason, "500-html") == ["silent-failure"]
     assert kinds("result", '{"checks": [] broken', "500-html") == ["hidden-failure"]

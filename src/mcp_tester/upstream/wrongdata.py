@@ -77,6 +77,8 @@ def parts_failed(text: str) -> bool:
             node, i = decoder.raw_decode(text, i)
         except (ValueError, RecursionError):
             return False
+        if isinstance(node, dict) and "status" in node:  # the whole call failed: that is what isError is for
+            return False
         parts += _parts(node)
     return bool(parts) and all(p["status"].lower() in _FAILED and any(isinstance(p.get(k), str) and p[k].strip()
                                                                       for k in _REASON) for p in parts)
