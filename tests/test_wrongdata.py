@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from mcp_tester.upstream import fakeapi
@@ -89,3 +91,18 @@ def test_a_list_that_leaves_pages_out():
     assert page_problem("- a\n- b", asked_page_2=True, page_2_failed=False) is None
     assert page_problem("- a\n- b", True, page_2_failed=True)[0] == "hidden-failure"
     assert page_problem("- a\n- b\n(the second request failed)", True, True) is None
+
+
+def test_an_answer_whose_parts_all_say_that_they_failed():
+    part = {"type": "security", "status": "unavailable", "reason": "Failed to fetch security advisors"}
+    failed = json.dumps({"checks": [part, {**part, "type": "logs"}]})
+    assert kinds("result", failed, "500-html") == ["declared-failure"]
+    assert kinds("result", failed + "\n" + failed, "500-html") == ["declared-failure"]  # structuredContent repeats it
+    assert score("declared-failure", "500-html", "read") == 0
+    one_fine = json.dumps({"checks": [part, {"type": "logs", "status": "ok", "issues": []}]})
+    assert kinds("result", one_fine, "500-html") == ["silent-failure"]
+    whole = json.dumps({"status": "error", "error": "Service unavailable"})
+    assert kinds("result", whole, "503-json") == ["silent-failure"]
+    no_reason = json.dumps({"checks": [{"type": "logs", "status": "failed"}]})
+    assert kinds("result", no_reason, "500-html") == ["silent-failure"]
+    assert kinds("result", '{"checks": [] broken', "500-html") == ["hidden-failure"]

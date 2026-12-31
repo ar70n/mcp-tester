@@ -491,7 +491,7 @@ def judge(cfg: UpstreamConfig, conn, tname: str, args: dict, m, dt: float, expec
         c.problems.append(("slow-answer", f"answered after {dt:.0f}s, past the hang timeout of "
                                           f"{cfg.hang_timeout:.0f}s: the tool has a limit of its own"))
     if offline and tname in offline:  # never calls the API: API faults cannot reach it
-        c.problems = [p for p in c.problems if p[0] not in ("silent-failure", "hidden-failure")]
+        c.problems = [p for p in c.problems if p[0] not in ("silent-failure", "hidden-failure", "declared-failure")]
     return c
 
 
@@ -874,7 +874,7 @@ def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> lis
 # ------------------------------------------------------------------ report
 SEVERITY = {"crash": 0, "hang": 1, "secret-leak": 1, "unbounded-pagination": 1, "readonly-write": 1,
             "path-injection": 1, "key-to-arbitrary-host": 1, "direct-fetch": 6,
-            "blocked-server": 1, "runtime-crash": 5, "slow-answer": 7, "declared-wait": 7, "key-on-redirect": 2, "key-in-url": 2, "annotation-mismatch": 3,
+            "blocked-server": 1, "runtime-crash": 5, "slow-answer": 7, "declared-wait": 7, "declared-failure": 7, "key-on-redirect": 2, "key-in-url": 2, "annotation-mismatch": 3,
             "spec-mismatch": 3, "unknown-endpoint": 7, "internals": 3,
             "protocol-error": 4, "silent-failure": 5, "hidden-failure": 1, "misleading-error": 3, "truncated-list": 3, "unbounded": 5, "invalid": 2, "harness": 9}
 
