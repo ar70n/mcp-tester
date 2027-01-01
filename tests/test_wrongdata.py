@@ -13,10 +13,10 @@ from mcp_tester.upstream.triage import score, verdict
 from mcp_tester.upstream.wrongdata import looks_empty, page_problem, says_failure
 
 
-def kinds(outcome: str, text: str, scenario: str, usual: str = "") -> list[str]:
+def kinds(outcome: str, text: str, scenario: str, usual: str = "", missing=()) -> list[str]:
     category, expect, _ = fakeapi.SCENARIOS[scenario]
     c = CallResult("t", {}, outcome, 0.1, text)
-    evaluate(c, text, expect, category, None, scenario, usual)
+    evaluate(c, text, expect, category, None, scenario, usual, missing)
     return [k for k, _ in c.problems]
 
 
@@ -106,3 +106,23 @@ def test_an_answer_whose_parts_all_say_that_they_failed():
     no_reason = json.dumps({"checks": [{"type": "logs", "status": "failed"}]})
     assert kinds("result", no_reason, "500-html") == ["silent-failure"]
     assert kinds("result", '{"checks": [] broken', "500-html") == ["hidden-failure"]
+
+
+def test_an_api_that_answers_401_when_something_does_not_exist():
+    blames = "Authentication failed: check your token"
+    assert kinds("tool-error", blames, "401-json") == []
+    assert kinds("tool-error", blames, "401-json", missing=[401]) == ["misleading-error"]
+    assert kinds("tool-error", blames, "403-empty", missing=[401]) == []  # only the status that was given
+    for honest in ("Repository a/b not found", "a/b does not exist, or it is private and needs a token",
+                   "Unauthorized. Check the repo name or your token", "HTTP 401"):
+        assert kinds("tool-error", honest, "401-json", missing=[401]) == []
+    assert kinds("result", "Repository a/b not found", "401-json", missing=[401]) == ["silent-failure"]
+    assert kinds("result", "Repository a/b not found", "401-json") == ["hidden-failure"]
+
+
+def test_a_wrong_reason_in_a_normal_result():
+    text = "Error: Could not find repo 'a/b'."
+    assert kinds("result", text, "403-empty") == ["silent-failure", "misleading-error"]
+    assert kinds("result", text, "404-html") == ["silent-failure"]
+    assert kinds("result", text, "401-json", missing=[401]) == ["silent-failure"]
+    assert kinds("result", "Error: 503", "503-json") == ["silent-failure"]

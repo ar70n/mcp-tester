@@ -222,7 +222,7 @@ def advice(kind: str, scenarios: list[str], access: str) -> str:
     if kind == "hidden-failure" and access != "write":
         return "the model tells the user that there is nothing, or gives incomplete data as complete"
     if kind == "misleading-error":
-        return "the model gives up or looks for something else, instead of retrying or asking for a valid key"
+        return "the model follows a wrong lead: compare the error with what the API really said"
     if kind == "truncated-list":
         return "check that the vendor's API pages this list; the answer should give the cursor or say that there is more"
     if kind in ("silent-failure", "hidden-failure") and access == "write":

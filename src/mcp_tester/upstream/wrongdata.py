@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Collection
 from typing import Any
 
 # Failures of the API that a tool cannot mistake for an answer (malformed
@@ -84,20 +85,37 @@ def parts_failed(text: str) -> bool:
                                                                       for k in _REASON) for p in parts)
 
 
-def failure_as_result(text: str, category: str, scenario: str) -> tuple[str, str]:
+BLAMES_THE_KEY = re.compile(r"unauthori[sz]ed|forbidden|denied|permission|api.?key|token|credential|authenticat|password"
+                            r"|log.?in|sign.?in", re.IGNORECASE)
+MAY_BE_MISSING = re.compile(r"not\s+(be\s+)?found|exists?\b|typo|misspel|spelling|wrong\s+(id|name)|is\s+private"
+                            r"|check\s+(that\s+)?the\s+(\w+\s+){0,2}(id|name)", re.IGNORECASE)
+
+
+def _means_missing(scenario: str, missing: Collection[int]) -> bool:
+    """Whether the API also gives this status for what does not exist
+    (``missing``: --missing-status), to not reveal what is private."""
+    return scenario[:3].isdigit() and int(scenario[:3]) in missing
+
+
+def failure_as_result(text: str, category: str, scenario: str, missing: Collection[int] = ()) -> tuple[str, str]:
     """The problem of a normal result when the API failed."""
     if parts_failed(text):
         return "declared-failure", f"every part of the answer says that it failed, but not isError: {text[:200]!r}"
-    honest = says_failure(text) or (scenario in ABOUT_THE_REQUEST and looks_empty(text) and not NOTHING.fullmatch(text))
+    honest = says_failure(text) or ((scenario in ABOUT_THE_REQUEST or _means_missing(scenario, missing)) and looks_empty(text) and not NOTHING.fullmatch(text))
     if honest or category not in REAL_FAILURES:
         return "silent-failure", f"API failure reported as success: {text[:200]!r}"
     how = "as if there was nothing" if looks_empty(text) else "with nothing about it"
     return "hidden-failure", f"API failure answered as a normal result, {how}: {text[:200]!r}"
 
 
-def misleading_error(text: str, category: str, scenario: str) -> tuple[str, str] | None:
+def misleading_error(text: str, category: str, scenario: str, missing: Collection[int] = ()) -> tuple[str, str] | None:
     """The problem of a tool error that gives a wrong reason."""
     if category not in REAL_FAILURES or scenario in ABOUT_THE_REQUEST:
+        return None
+    if _means_missing(scenario, missing):
+        if BLAMES_THE_KEY.search(text) and not MAY_BE_MISSING.search(text):
+            return "misleading-error", (f"this API answers {scenario[:3]} also when something does not exist, but the "
+                                        f"error only blames the key: {text[:200]!r}")
         return None
     if not looks_empty(text) or NOTHING.fullmatch(text) or CAUSE.search(EMPTY.sub(" ", text)):
         return None
