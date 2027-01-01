@@ -33,7 +33,9 @@ EMPTY = re.compile(
 NOT_THERE = re.compile(
     r"""\bnot\s+(be\s+)?found\b | \bdoes(n't|\s+not)\s+exist\b
       | \b(could\s*n[o']t|cannot|can't|unable\s+to)\s+find\b
-      | \bno\s+(such\b | (?!(json|data|details|response|content|body|more|api|key|token|credentials?)\b)[\w'"./-]+(\s+[\w'"./-]+){0,3}?
+      | \b(returned|found|got)\s+(no|0|zero)\s+(results?|match(es)?|items?)\b
+      | \bno\s+(such\b | (?!(json|data|details|response|content|body|more|api|key|token|credentials?)\b)
+                [\w'"./-]+(\s+[\w'"./-]+){0,3}?
                 \s+(found|exists?|named)\b)""", re.IGNORECASE | re.VERBOSE)
 NOTHING = re.compile(r"\s*(\[\s*\]|\{\s*\}|null|undefined|None)?\s*")
 FAILURE = re.compile(

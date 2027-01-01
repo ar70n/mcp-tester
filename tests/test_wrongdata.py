@@ -137,6 +137,10 @@ def test_an_error_that_is_not_about_something_missing(text):
     assert kinds("result", text, "500-html") == ["silent-failure"]
 
 
+def test_no_results_as_the_reason():
+    assert kinds("tool-error", "The library returned no result.", "500-html") == ["misleading-error"]
+
+
 def test_wrong_reasons_do_not_repeat_declared_failures():
     text = json.dumps({"checks": [{"status": "failed", "reason": "Project not found"}]})
     assert kinds("result", text, "500-html") == ["declared-failure"]
