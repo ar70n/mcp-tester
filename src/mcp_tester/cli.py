@@ -438,7 +438,7 @@ def cmd_upstream(a) -> int:
                          hang_timeout=a.hang_timeout, memory=a.docker_memory or "1g", worker=worker, extra_docker=list(a.docker_arg),
                          http_port=a.http_port, http_path=a.path, headers=headers,
                          openapi_routes=openapi_routes, openapi_source=a.openapi,
-                         healthy=list(a.healthy_path), fixed=list(a.fixed_response), audit=not a.no_audit, openapi_ops=openapi_ops, read_only=a.read_only)
+                         healthy=list(a.healthy_path), missing_status=list(a.missing_status), fixed=list(a.fixed_response), audit=not a.no_audit, openapi_ops=openapi_ops, read_only=a.read_only)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # e.g. `timeout`: the containers must not stay behind
     try:
         results = run_all(cfg, Path(a.out))
@@ -534,6 +534,9 @@ def main(argv: list[str] | None = None) -> int:
                     "(default 34), for servers that check the length of the key")
     up.add_argument("--env", action="append", type=_kv, default=[], metavar="KEY=VALUE")
     up.add_argument("--scenario", action="append", metavar="NAME", help="only these scenarios (repeatable)")
+    up.add_argument("--missing-status", type=int, choices=[401, 403], action="append", default=[], metavar="STATUS",
+                    help="the API answers 401 or 403, not 404, when something does not exist (repeatable). An error that "
+                         "only blames the key is then a misleading-error, and \"not found\" is not")
     up.add_argument("--healthy-path", action="append", default=[], metavar="GLOB",
                     help="API path that keeps its normal answer in every scenario (repeatable), e.g. "
                          "'/client/v4/user' for a server that checks the caller's key before each request: otherwise "

@@ -188,6 +188,8 @@ def score(kind: str, scenario: str, access: str) -> int:
         impact = MEDIUM
     if kind == "hidden-failure" and access == "write":
         impact = HIGH
+    if kind == "misleading-error" and scenario in ("401-json", "403-empty"):
+        impact = LOW  # some APIs do answer that to what does not exist: see --missing-status
     return likelihood * impact
 
 
@@ -221,8 +223,10 @@ def advice(kind: str, scenarios: list[str], access: str) -> str:
         return "only matters if the vendor's API reports errors with status 200"
     if kind == "hidden-failure" and access != "write":
         return "the model tells the user that there is nothing, or gives incomplete data as complete"
+    if kind == "misleading-error" and set(scenarios) <= {"401-json", "403-empty"}:
+        return "check what the API answers to a wrong id: if it is this status, use --missing-status"
     if kind == "misleading-error":
-        return "the model gives up or looks for something else, instead of retrying or asking for a valid key"
+        return "the model follows a wrong lead: compare the error with what the API really said"
     if kind == "truncated-list":
         return "check that the vendor's API pages this list; the answer should give the cursor or say that there is more"
     if kind in ("silent-failure", "hidden-failure") and access == "write":

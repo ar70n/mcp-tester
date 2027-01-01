@@ -119,6 +119,11 @@ to look at first:
 | `silent-failure` | The text does tell the failure, but without `isError: true`. |
 | `declared-failure` | Informational: a structured answer where every part has a status of `unavailable` or `failed`, and the reason. |
 
+Some APIs answer 401 or 403, not 404, when something does not exist, to not
+reveal what is private. Say so with `--missing-status 401`: an error that only
+blames the key is then a `misleading-error`, because a mistyped id is the usual
+cause, and "not found" is not.
+
 The pages are tested in the audit, one tool at a time, and also with a second
 page that fails. It needs an API whose answers have a pointer to the next page:
 use `--openapi` or a `--profile`, because the `generic` one has none.

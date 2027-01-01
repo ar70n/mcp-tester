@@ -51,6 +51,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -248,8 +249,9 @@ def _text_of(result: Any) -> str:
 
 
 def evaluate(call: CallResult, msg_raw: str, expect: str, category: str, secret: str | None, scenario: str = "",
-             usual: str = "") -> None:
-    """``usual``: what the tool says when it fails with the normal answer too."""
+             usual: str = "", missing: Collection[int] = ()) -> None:
+    """``usual``: what the tool says when it fails with the normal answer too; ``missing``: the statuses
+    with which the API also answers that something does not exist."""
     if call.outcome in ("hang", "crash", "invalid"):
         call.problems.append((call.outcome, call.text[:300]))
         return
@@ -261,9 +263,11 @@ def evaluate(call: CallResult, msg_raw: str, expect: str, category: str, secret:
         if call.outcome == "rpc-error":
             call.problems.append(("protocol-error", f"API failure surfaced as a JSON-RPC error: {call.text[:200]}"))
         elif call.outcome == "result":
-            call.problems.append(failure_as_result(call.text, category, scenario))
-        elif not usual or call.text[:80] != usual[:80]:
-            wrong = misleading_error(call.text, category, scenario)
+            call.problems.append(failure_as_result(call.text, category, scenario, missing))
+        # The reason may be wrong whether isError is set or not; a hidden failure gives none.
+        if call.outcome in ("result", "tool-error") and not any(k == "hidden-failure" for k, _ in call.problems) \
+                and (not usual or call.text[:80] != usual[:80]):
+            wrong = misleading_error(call.text, category, scenario, missing)
             if wrong:
                 call.problems.append(wrong)
     elif call.outcome == "rpc-error":
@@ -305,6 +309,7 @@ class UpstreamConfig:
     audit: bool = True
     openapi_ops: list | None = None
     read_only: bool = False
+    missing_status: list[int] = field(default_factory=list)  # besides 404, what the API answers to a wrong id
     healthy: list[str] = field(default_factory=list)  # API paths (globs) that no scenario breaks
     fixed: list[tuple[str, str]] = field(default_factory=list)  # (glob, body): the same answer in every scenario
     # A Cloudflare Worker (transport/workers.py) instead of image + command; always over HTTP.
@@ -482,7 +487,7 @@ def judge(cfg: UpstreamConfig, conn, tname: str, args: dict, m, dt: float, expec
         else:
             c = CallResult(tname, args, "invalid", dt, m.summary(300), len(raw))
     usual = next((r.control_fails for r in cfg.reach if r.tool == tname), "")
-    evaluate(c, raw, expect, category, cfg.secret, scenario, usual)
+    evaluate(c, raw, expect, category, cfg.secret, scenario, usual, cfg.missing_status)
     declared = declared_wait((cfg.tool_defs.get(tname) or {}).get("description"))
     if c.outcome == "hang" and declared >= dt:
         c.problems = [("declared-wait", f"no answer within {dt:.0f}s, but its description says that it waits up to "
@@ -491,7 +496,8 @@ def judge(cfg: UpstreamConfig, conn, tname: str, args: dict, m, dt: float, expec
         c.problems.append(("slow-answer", f"answered after {dt:.0f}s, past the hang timeout of "
                                           f"{cfg.hang_timeout:.0f}s: the tool has a limit of its own"))
     if offline and tname in offline:  # never calls the API: API faults cannot reach it
-        c.problems = [p for p in c.problems if p[0] not in ("silent-failure", "hidden-failure", "declared-failure")]
+        c.problems = [p for p in c.problems if p[0] not in ("silent-failure", "hidden-failure", "declared-failure",
+                                                             "misleading-error")]
     return c
 
 
