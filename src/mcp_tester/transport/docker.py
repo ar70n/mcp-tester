@@ -211,9 +211,18 @@ def container_ip(name: str, network: str = INTERNAL_NETWORK) -> str | None:
     return ip or None
 
 
+def localhost_headers(headers: dict[str, str], port: int) -> dict[str, str]:
+    """``headers`` with ``Host: localhost:PORT`` unless they name a host."""
+    if any(k.lower() == "host" for k in headers):
+        return headers
+    return {"Host": f"localhost:{port}", **headers}
+
+
 def attach_http(http_cfg, cfg: StdioConfig, port: int, path: str) -> None:
     """Point an HttpConfig at the container started by ``cfg`` (a dockerized
-    command): URL from the container IP on the internal network."""
+    command): URL from the container IP on the internal network. The Host header
+    is what a local client would send: servers protected from DNS rebinding
+    reject any other, and the container IP is not known when they start."""
     argv = cfg.argv()
     name = None
     joined = " ".join(argv)
@@ -223,6 +232,7 @@ def attach_http(http_cfg, cfg: StdioConfig, port: int, path: str) -> None:
     if name is None:
         raise ValueError(f"dockerized HTTP command has no --name: {joined}")
     http_cfg.port = port
+    http_cfg.extra_headers = localhost_headers(http_cfg.extra_headers, port)
     http_cfg.docker_container = name
     http_cfg.url = "http://{ip}:" + str(port) + path
 
