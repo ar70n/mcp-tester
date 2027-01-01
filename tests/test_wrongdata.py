@@ -126,3 +126,22 @@ def test_a_wrong_reason_in_a_normal_result():
     assert kinds("result", text, "404-html") == ["silent-failure"]
     assert kinds("result", text, "401-json", missing=[401]) == ["silent-failure"]
     assert kinds("result", "Error: 503", "503-json") == ["silent-failure"]
+
+
+@pytest.mark.parametrize("text", [
+    '{"error": "Something broke", "details": []}', "Error: no data available", "Error: the service is not available",
+    "Failed to load project. No details available.", "Error: no more requests available this hour",
+    "Error: the API returned HTML, no JSON found", "Error: No API key found", "Error: unexpected response. No results."])
+def test_an_error_that_is_not_about_something_missing(text):
+    assert kinds("tool-error", text, "500-html") == []
+    assert kinds("result", text, "500-html") == ["silent-failure"]
+
+
+def test_wrong_reasons_do_not_repeat_declared_failures():
+    text = json.dumps({"checks": [{"status": "failed", "reason": "Project not found"}]})
+    assert kinds("result", text, "500-html") == ["declared-failure"]
+
+
+def test_a_wrong_reason_for_401_is_to_check_first():
+    assert verdict(score("misleading-error", "429-retry-after", "read")) == "report"
+    assert verdict(score("misleading-error", "401-json", "read")) == "check"

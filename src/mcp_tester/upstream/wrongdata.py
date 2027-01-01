@@ -28,6 +28,13 @@ EMPTY = re.compile(
     r"""\b(no|0|zero)\b[^.\n]{0,60}?\b(found|match(es|ed|ing)?|results?|available|exists?|yet|named)\b
       | \bnot\s+(be\s+)?found\b | \bdoes(n't|\s+not)\s+exist\b | \b(could\s*n[o']t|cannot|can't|unable\s+to)\s+find\b
       | "?\w+"?:\s*\[\s*\]""", re.IGNORECASE | re.VERBOSE)
+# That a thing does not exist. Narrower than EMPTY: an empty list, or "no data
+# available", in an error is not a wrong reason.
+NOT_THERE = re.compile(
+    r"""\bnot\s+(be\s+)?found\b | \bdoes(n't|\s+not)\s+exist\b
+      | \b(could\s*n[o']t|cannot|can't|unable\s+to)\s+find\b
+      | \bno\s+(such\b | (?!(json|data|details|response|content|body|more|api|key|token|credentials?)\b)[\w'"./-]+(\s+[\w'"./-]+){0,3}?
+                \s+(found|exists?|named)\b)""", re.IGNORECASE | re.VERBOSE)
 NOTHING = re.compile(r"\s*(\[\s*\]|\{\s*\}|null|undefined|None)?\s*")
 FAILURE = re.compile(
     r"""error|fail|invalid|exception|unauthori[sz]ed|forbidden|denied|unavailable|unexpected|timed?[ -]?out|abort
@@ -112,12 +119,14 @@ def misleading_error(text: str, category: str, scenario: str, missing: Collectio
     """The problem of a tool error that gives a wrong reason."""
     if category not in REAL_FAILURES or scenario in ABOUT_THE_REQUEST:
         return None
+    if parts_failed(text):
+        return None
     if _means_missing(scenario, missing):
         if BLAMES_THE_KEY.search(text) and not MAY_BE_MISSING.search(text):
             return "misleading-error", (f"this API answers {scenario[:3]} also when something does not exist, but the "
                                         f"error only blames the key: {text[:200]!r}")
         return None
-    if not looks_empty(text) or NOTHING.fullmatch(text) or CAUSE.search(EMPTY.sub(" ", text)):
+    if not NOT_THERE.search(text) or CAUSE.search(EMPTY.sub(" ", text)):
         return None
     return "misleading-error", f"the API failed, but the error says that something does not exist: {text[:200]!r}"
 
