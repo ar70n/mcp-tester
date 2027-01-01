@@ -313,13 +313,6 @@ class WorkerProject:
             shutil.rmtree(self.scratch, ignore_errors=True)
 
 
-def localhost_headers(headers: dict[str, str], port: int) -> dict[str, str]:
-    """``headers`` with ``Host: localhost:PORT`` unless they name a host."""
-    if any(k.lower() == "host" for k in headers):
-        return headers
-    return {"Host": f"localhost:{port}", **headers}
-
-
 def worker_http(project: WorkerProject, env: dict[str, str], opts: DockerOptions, port: int | None, path: str,
                 headers: dict[str, str], ca: Path | None = None) -> HttpConfig:
     """The HTTP target of a Worker: ``wrangler dev`` in a container on the internal network. ``env`` is
@@ -332,6 +325,6 @@ def worker_http(project: WorkerProject, env: dict[str, str], opts: DockerOptions
     http = HttpConfig(url="", server=server, ready_timeout=120.0, ready_http=True,
                       crash_markers=(RUNTIME_FATAL, CRASH_MARKER),
                       ready_below_500=bool(project.opts.background),
-                      extra_headers=localhost_headers(headers, port))
+                      extra_headers=headers)
     attach_http(http, server, port, path)
     return http

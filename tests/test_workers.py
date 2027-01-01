@@ -15,7 +15,7 @@ import pytest
 
 from mcp_tester import cli
 from mcp_tester.transport import workers as w
-from mcp_tester.transport.docker import DockerOptions
+from mcp_tester.transport.docker import DockerOptions, attach_http, localhost_headers
 from mcp_tester.transport.http import HttpConfig, HttpServerProcess
 from mcp_tester.transport.stdio import StdioConfig
 from mcp_tester.upstream import fakeapi
@@ -196,8 +196,8 @@ def test_background_commands_get_the_variables_and_wrangler_does_not(project, do
 
 
 def test_host_header_given_by_the_user_wins():
-    assert w.localhost_headers({"X": "1"}, 5) == {"Host": "localhost:5", "X": "1"}
-    assert w.localhost_headers({"host": "mcp.example.com"}, 5) == {"host": "mcp.example.com"}
+    assert localhost_headers({"X": "1"}, 5) == {"Host": "localhost:5", "X": "1"}
+    assert localhost_headers({"host": "mcp.example.com"}, 5) == {"host": "mcp.example.com"}
 
 
 def test_fake_api_needs_a_worker_and_a_host(project):
@@ -328,3 +328,13 @@ def test_a_minimal_worker_shows_only_its_sdk(tmp_path):
     own = {(g["check_id"], g["severity"]) for g in data["root_causes"] if g["origin"] != "sdk"}
     assert own <= {("http.origin", "suspicious")}
     assert sorted(p.name for p in app.iterdir()) == before  # nothing written to the project
+
+
+def test_a_container_is_asked_as_localhost():
+    """A server with a list of allowed hosts answers 421 to its own container IP."""
+    def host(headers):
+        http = HttpConfig(url="", extra_headers=headers)
+        attach_http(http, StdioConfig(command=["docker", "run", "--name", "c", "image"]), 8080, "/mcp")
+        return http.extra_headers
+    assert host({"X": "1"}) == {"Host": "localhost:8080", "X": "1"}
+    assert host({"Host": "mcp.example.com"}) == {"Host": "mcp.example.com"}

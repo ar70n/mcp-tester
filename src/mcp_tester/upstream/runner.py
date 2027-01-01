@@ -748,6 +748,7 @@ def _isolation(cfg: UpstreamConfig, api: FakeApiContainer, target: Target, conn,
     keys only): see audit.run_isolation."""
     import secrets as _secrets
 
+    from ..transport.docker import localhost_headers
     from ..transport.http import _SERVERS, HttpConfig
     from .audit import run_isolation
     srv = _SERVERS.get(id(target.http))
@@ -755,6 +756,8 @@ def _isolation(cfg: UpstreamConfig, api: FakeApiContainer, target: Target, conn,
         return []
     secret2 = cfg.secret[: -8] + _secrets.token_hex(4) if cfg.secret else ""
     headers = {k: v.replace("{secret}", secret2) for k, v in cfg.headers.items()}
+    if target.http.port:
+        headers = localhost_headers(headers, target.http.port)
     t2 = Target(None, timeout=20.0, startup_timeout=60.0, http=HttpConfig(url=srv.url, extra_headers=headers),
                 secrets=[("api key", secret2)])
     conn2 = t2.connect(era="legacy")

@@ -130,7 +130,7 @@ use `--openapi` or a `--profile`, because the `generic` one has none.
 | `--profile tavily\|exa\|supabase\|neon\|firecrawl\|perplexity\|posthog\|generic` | Plausible answers per endpoint, so the control scenario (`ok`) exercises the happy path. |
 | `--openapi SPEC` | No hand-written profile needed: builds the answers from the vendor's OpenAPI 3.x document (file or URL). |
 | `--tool-args FILE` | Real arguments for tools that need them (`{"tool": {"arg": value}}`). |
-| `--http-port PORT`, `--header 'Authorization: Bearer {secret}'` | For Streamable HTTP servers that take the key per request. `PORT` is exported to the server and `{secret}` becomes the canary. Each scenario gets a fresh container. |
+| `--http-port PORT`, `--header 'Authorization: Bearer {secret}'` | For Streamable HTTP servers that take the key per request. `PORT` is exported to the server and `{secret}` becomes the canary. Each scenario gets a fresh container. The requests carry `Host: localhost:PORT`, as from a local client, because many servers reject other hosts; change it with `--header 'Host: ...'`. |
 
 With `--openapi`, every operation's control answer is its documented example,
 or else a plain instance of its success response schema (`$ref`s,
