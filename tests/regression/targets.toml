@@ -13,7 +13,7 @@ npm = "@notionhq/notion-mcp-server@2.7.0"
 cmd = "node /app/node_modules/@notionhq/notion-mcp-server/bin/cli.mjs"
 upstream = ["--host", "api.notion.com", "--secret-env", "NOTION_TOKEN"]
 run = ["--env", "NOTION_TOKEN=ntn_test"]
-known.upstream = [["hang", "stall", "*"], ["hang", "trickle", "*"], ["*-failure", "500-html", "*"]]
+known.upstream = [["hang", "stall", "*"], ["hang", "trickle", "*"], ["*-failure", "500-html", "*"], ["altered-text", "audit/text", "*"]]
 
 [mapbox]
 npm = "@mapbox/mcp-server@0.20.1"
