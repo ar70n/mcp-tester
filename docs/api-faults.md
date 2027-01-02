@@ -116,6 +116,7 @@ to look at first:
 | `hidden-failure` | The API failed, and the answer is "no results" or "done", with nothing about the failure. |
 | `misleading-error` | "Project not found", when the API said that the key is wrong, or that it is out of service. |
 | `truncated-list` | The first page of a list as if it was all: the tool does not ask for the next one, and its answer does not tell that there is more. |
+| `altered-text` | The user's text was sent, but the API got something else: `{"retries": 3}` as an object, `123` as a number, or a query cut at `&`. |
 | `silent-failure` | The text does tell the failure, but without `isError: true`. |
 | `declared-failure` | Informational: a structured answer where every part has a status of `unavailable` or `failed`, and the reason. |
 

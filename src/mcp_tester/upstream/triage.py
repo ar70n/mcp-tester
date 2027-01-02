@@ -75,6 +75,7 @@ LIKELIHOOD: dict[str, tuple[int, str]] = {
     "audit/arguments": (COMMON, "happens with ordinary arguments"),
     "audit/connect": (OCCASIONAL, "a connection that fails"),
     "audit/pages": (OCCASIONAL, "only when there is more than one page"),
+    "audit/text": (OCCASIONAL, "a text that looks like JSON or a number, or that has symbols"),
     "audit/isolation": (COMMON, "two users at the same time are enough"),
     "audit/inject": (OCCASIONAL, "needs a hostile argument (prompt injection)"),
     "audit/code": (COMMON, "any client that can call the code tool"),
@@ -90,7 +91,7 @@ IMPACT: dict[str, int] = {
     "hang": MEDIUM, "invalid": MEDIUM, "unbounded-pagination": MEDIUM, "key-on-redirect": MEDIUM,
     "key-in-url": MEDIUM, "spec-mismatch": MEDIUM,
     "hidden-failure": MEDIUM,  # HIGH for writes
-    "misleading-error": MEDIUM, "truncated-list": MEDIUM,
+    "misleading-error": MEDIUM, "truncated-list": MEDIUM, "altered-text": MEDIUM,
     "silent-failure": LOW,  # MEDIUM for writes: the model believes that something was done
     "annotation-mismatch": LOW, "protocol-error": LOW, "internals": LOW, "unbounded": LOW,
     "runtime-crash": LOW,  # production runs Cloudflare's current runtime, not the version the project pins
@@ -227,6 +228,8 @@ def advice(kind: str, scenarios: list[str], access: str) -> str:
         return "check what the API answers to a wrong id: if it is this status, use --missing-status"
     if kind == "misleading-error":
         return "the model follows a wrong lead: compare the error with what the API really said"
+    if kind == "altered-text":
+        return "the API gets something else than what the user wrote: check whether it rejects it or stores it changed"
     if kind == "truncated-list":
         return "check that the vendor's API pages this list; the answer should give the cursor or say that there is more"
     if kind in ("silent-failure", "hidden-failure") and access == "write":

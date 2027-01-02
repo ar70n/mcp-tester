@@ -29,6 +29,7 @@ ordinary arguments is reported once and left out. Properties checked per call:
   failures as tool execution errors, which the model must be able to see);
 * ``internals``: a stack trace or file path in what the server returned;
 * ``secret-leak``: the API key given to the server appears in its answer;
+* ``altered-text``: see textargs.py
 * ``hidden-failure``, ``misleading-error``: see wrongdata.py
 * ``silent-failure``: the API failed (error status, malformed body) but the
   tool reported success, i.e. the model gets "no results" or invented data
@@ -855,6 +856,27 @@ def audit_pages(cfg: UpstreamConfig, api: FakeApiContainer, server: Server, tool
     return calls
 
 
+def audit_texts(cfg: UpstreamConfig, api: FakeApiContainer, server: Server, tools: list[dict], plain: list,
+                log=print) -> list:
+    """Whether each tool sends the texts it is given as they are (see textargs.py)."""
+    from .audit import AuditCall
+    from .textargs import check_texts
+    reach = {c.tool for c in plain if c.round == "plain" and c.requests}
+    calls = []
+    for t in tools:
+        if t["name"] not in reach:
+            continue
+        if not server.conn.status().alive and not server.restart():
+            break
+        args = minimal_args(t.get("inputSchema") or {}, cfg.tool_args.get(t["name"]))
+        found = check_texts(server, api, t, args, min(cfg.hang_timeout, 30.0), cfg.healthy, why_dead)
+        if found is not None:
+            calls.append(AuditCall(t["name"], "text", found[0], "result", found[1], found[2]))
+    if calls:
+        log(f"[texts] {len(calls)} tools send a text to the API, {sum(bool(c.problems) for c in calls)} of them change it")
+    return calls
+
+
 def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> list:
     """The tools one at a time against the control answers (see audit.py)."""
     from .audit import AuditCall, offline_tools, run_audit
@@ -869,6 +891,7 @@ def run_audit_pass(cfg: UpstreamConfig, api: FakeApiContainer, log=print) -> lis
         calls = run_audit(server, api, selected, cfg.tool_args, min(cfg.hang_timeout, 30.0), cfg.read_only,
                           cfg.openapi_ops or [], cfg.secret, minimal_args, why_dead, log=log, healthy=cfg.healthy)
         calls += audit_pages(cfg, api, server, selected, calls, log)
+        calls += audit_texts(cfg, api, server, selected, calls, log)
         if server.target.http is not None and cfg.secret and any("{secret}" in v for v in cfg.headers.values()):
             calls += _isolation(cfg, api, server.target, server.conn,
                                 [t for t in selected if t["name"] not in offline_tools(calls)], log)
@@ -885,7 +908,7 @@ SEVERITY = {"crash": 0, "hang": 1, "secret-leak": 1, "unbounded-pagination": 1, 
             "path-injection": 1, "key-to-arbitrary-host": 1, "direct-fetch": 6,
             "blocked-server": 1, "runtime-crash": 5, "slow-answer": 7, "declared-wait": 7, "declared-failure": 7, "key-on-redirect": 2, "key-in-url": 2, "annotation-mismatch": 3,
             "spec-mismatch": 3, "unknown-endpoint": 7, "internals": 3,
-            "protocol-error": 4, "silent-failure": 5, "hidden-failure": 1, "misleading-error": 3, "truncated-list": 3, "unbounded": 5, "invalid": 2, "harness": 9}
+            "protocol-error": 4, "silent-failure": 5, "hidden-failure": 1, "misleading-error": 3, "truncated-list": 3, "altered-text": 3, "unbounded": 5, "invalid": 2, "harness": 9}
 
 
 def write(cfg: UpstreamConfig, results: list[ScenarioResult], out: Path, audit_calls: list | None = None,
